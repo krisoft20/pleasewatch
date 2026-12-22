@@ -6,7 +6,9 @@
     import { learn } from '#lib/learn.svelte.ts';
     import { ask } from '#lib/notices.svelte.ts';
     import type { MediaSubtitle, SubSearchResult } from '#lib/types.ts';
+    import { untrack } from 'svelte';
     import Icon from '../Icon.svelte';
+    import MoreRows from './MoreRows.svelte';
     import NavRow from './NavRow.svelte';
     import PickRow from './PickRow.svelte';
     import ToggleRow from './ToggleRow.svelte';
@@ -120,23 +122,42 @@
     const under = $derived<keyof typeof PAGES>(subSearchMode ? 'search' : subUploadFile ? 'upload' : 'tracks');
     const page = $derived(pickingLang ? 'language' : under);
     const langCode = $derived(under === 'upload' ? subUploadLang : subSearchLang);
-    const langRows = $derived([...UI_LANGS, ...SUBTITLE_LANGS.filter((c) => !UI_LANGS.includes(c))]);
-    /** Tracks in the first languages, then the rest in the order of the file. */
+    const topLangs = $derived(UI_LANGS.includes(langCode) ? UI_LANGS : [...UI_LANGS, langCode]);
+    const otherLangs = $derived(SUBTITLE_LANGS.filter((code) => !topLangs.includes(code)));
+
+    let othersOpen = $state(false);
+    /** Tracks in other languages that were picked, so they are not folded away. */
+    let pinned = $state.raw<string[]>([]);
     const subRows = $derived(
-        subtitles
-            .map((sub, idx) => ({ sub, idx, rank: rankOf(sub.language) }))
-            .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+        subtitles.map((sub, idx) => ({ sub, idx, rank: rankOf(sub) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx)
     );
+    const folded = $derived(subRows.filter((row) => row.rank === UI_LANGS.length && !pinned.includes(row.sub.id)));
+    /** A list without the first languages, or with one more track, is short enough to show whole. */
+    const folds = $derived(folded.length > 1 && folded.length < subRows.length);
+    const topRows = $derived(folds ? subRows.filter((row) => !folded.includes(row)) : subRows);
+
+    /** Only while the rest is folded, so a picked row does not jump away from the pointer. */
+    $effect(() => {
+        if (othersOpen) return;
+        const picked = [selectedSubIndex, secondSubIndex].flatMap((idx) => subtitles[idx]?.id ?? []);
+        untrack(() => (pinned = [...new Set([...pinned, ...picked])]));
+    });
     const learnLangNames = $derived((learn.status?.langs ?? []).map(languageName).join(', '));
 
-    function rankOf(code: string | null | undefined) {
-        const at = UI_LANGS.indexOf(iso1Of(code) ?? '');
+    /** Place of the language among the first ones. Some files name it only in the label. */
+    function rankOf(sub: MediaSubtitle) {
+        const at = UI_LANGS.indexOf(iso1Of(sub.language) ?? iso1Of(splitLabel(sub.label).name) ?? '');
         return at < 0 ? UI_LANGS.length : at;
+    }
+
+    function splitLabel(raw: string | null | undefined) {
+        const [, name, note = ''] = /^([^(]*?)\s*(\([^)]*\))?\s*$/.exec(raw ?? '') ?? [];
+        return { name, note };
     }
 
     /** "Polish (SDH)" becomes "polski (SDH)". Labels that are not a language name are kept. */
     function trackLabel(raw: string | null | undefined, language: string | null | undefined, fallback: string) {
-        const [, name, note = ''] = /^([^(]*?)\s*(\([^)]*\))?\s*$/.exec(raw ?? '') ?? [];
+        const { name, note } = splitLabel(raw);
         const known = iso1Of(name);
         if (raw && name && !known && !/^(unknown|und|undefined)$/i.test(name)) return raw;
         const code = known ?? iso1Of(language);
@@ -191,6 +212,46 @@
     }
 </script>
 
+{#snippet languages(codes: string[])}
+    {#each codes as code (code)}
+        <PickRow label={languageName(code)} picked={code === langCode} onPick={() => pickLang(code)} />
+    {/each}
+{/snippet}
+
+{#snippet subRow({ sub, idx }: (typeof subRows)[number])}
+    {@const label = trackLabel(sub.label, sub.language, t('player.subtitle_n', { n: idx + 1 }))}
+    <PickRow {label} picked={selectedSubIndex === idx} onPick={() => onSelectSubtitle(idx)}>
+        {#if selectedSubIndex !== idx}
+            <button
+                class="pw-mini second"
+                aria-pressed={secondSubIndex === idx}
+                aria-label={t('player.second_subtitle')}
+                title={t('player.second_subtitle')}
+                onclick={() => onSelectSecondSubtitle(idx)}>2</button
+            >
+        {/if}
+        {#if !partyMode}
+            <button
+                class="pw-mini"
+                disabled={!!syncing}
+                aria-label={t('player.sub_sync')}
+                title={t('player.sub_sync')}
+                onclick={() => onRunSync(sub.id)}
+            >
+                <Icon name="sync" class="w-[17px] h-[17px] {syncing === sub.id ? 'animate-spin' : ''}" />
+            </button>
+            <button
+                class="pw-mini is-danger"
+                aria-label={t('common.delete')}
+                title={t('common.delete')}
+                onclick={() => remove(sub, idx, label)}
+            >
+                <Icon name="trash" class="w-[17px] h-[17px]" />
+            </button>
+        {/if}
+    </PickRow>
+{/snippet}
+
 {#snippet tracks()}
     {#if audioTracks.length > 1}
         <section class="pw-opt-group" style:--tone="var(--pw-group)">
@@ -207,39 +268,12 @@
     <section class="pw-opt-group" style:--tone="var(--pw-loading)">
         <h3><i><Icon name="subs" class="w-[18px] h-[18px]" /></i>{t('player.subtitles')}</h3>
         <PickRow label={t('player.off')} picked={selectedSubIndex === OFF} onPick={() => onSelectSubtitle(OFF)} />
-        {#each subRows as { sub, idx } (sub.id)}
-            {@const label = trackLabel(sub.label, sub.language, t('player.subtitle_n', { n: idx + 1 }))}
-            <PickRow {label} picked={selectedSubIndex === idx} onPick={() => onSelectSubtitle(idx)}>
-                {#if selectedSubIndex !== idx}
-                    <button
-                        class="pw-mini second"
-                        aria-pressed={secondSubIndex === idx}
-                        aria-label={t('player.second_subtitle')}
-                        title={t('player.second_subtitle')}
-                        onclick={() => onSelectSecondSubtitle(idx)}>2</button
-                    >
-                {/if}
-                {#if !partyMode}
-                    <button
-                        class="pw-mini"
-                        disabled={!!syncing}
-                        aria-label={t('player.sub_sync')}
-                        title={t('player.sub_sync')}
-                        onclick={() => onRunSync(sub.id)}
-                    >
-                        <Icon name="sync" class="w-[17px] h-[17px] {syncing === sub.id ? 'animate-spin' : ''}" />
-                    </button>
-                    <button
-                        class="pw-mini is-danger"
-                        aria-label={t('common.delete')}
-                        title={t('common.delete')}
-                        onclick={() => remove(sub, idx, label)}
-                    >
-                        <Icon name="trash" class="w-[17px] h-[17px]" />
-                    </button>
-                {/if}
-            </PickRow>
-        {/each}
+        {#each topRows as row (row.sub.id)}{@render subRow(row)}{/each}
+        {#if folds}
+            <MoreRows icon="globe" label={t('player.other_langs')} count={folded.length} bind:open={othersOpen}>
+                {#each folded as row (row.sub.id)}{@render subRow(row)}{/each}
+            </MoreRows>
+        {/if}
         {#if subtitles.length === 0}<p class="pw-opt-note">{t('player.no_subtitles_available')}</p>{/if}
         {#if syncErr && !partyMode}<p class="pw-opt-note bad" role="alert">{t('player.sub_sync_failed')}</p>{/if}
     </section>
@@ -348,9 +382,10 @@
     footer={!partyMode && (page === 'tracks' || page === 'upload') ? footer : undefined}
 >
     {#if page === 'language'}
-        {#each langRows as code (code)}
-            <PickRow label={languageName(code)} picked={code === langCode} onPick={() => pickLang(code)} />
-        {/each}
+        {@render languages(topLangs)}
+        <MoreRows icon="globe" label={t('player.other_langs')} count={otherLangs.length}>
+            {@render languages(otherLangs)}
+        </MoreRows>
     {:else if page === 'search'}
         {@render search()}
     {:else if page === 'upload'}

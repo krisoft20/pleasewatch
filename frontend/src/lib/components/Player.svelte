@@ -8,6 +8,7 @@
     import EpisodeDrawer from './player/EpisodeDrawer.svelte';
     import AudioSubsPanel from './player/AudioSubsPanel.svelte';
     import PlayerSettingsPanel from './player/PlayerSettingsPanel.svelte';
+    import PlayTime from './player/PlayTime.svelte';
     import LiveSourcePanel from './player/LiveSourcePanel.svelte';
     import ClipPanel from './player/ClipPanel.svelte';
     import WatchTogetherPanel from './player/WatchTogetherPanel.svelte';
@@ -16,6 +17,7 @@
     import LearnWord from './player/LearnWord.svelte';
     import { learn } from '#lib/learn.svelte.ts';
     import { bcp47Of, englishName, iso1Of } from '#lib/langs.ts';
+    import { fmtClock } from '#lib/duration.ts';
     import { i18n, plural, t, UI_LANGS } from '#lib/i18n.svelte.ts';
     import { MOTION } from '#lib/motion.ts';
     import { tellError } from '#lib/notices.svelte.ts';
@@ -2240,14 +2242,6 @@
     function onControlAreaClick(e: MouseEvent | TouchEvent) {
         e.stopPropagation();
     }
-    function fmt(s: number): string {
-        if (isNaN(s)) return '0:00';
-        const h = Math.floor(s / 3600);
-        const m = Math.floor((s % 3600) / 60);
-        const sec = Math.floor(s % 60);
-        if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
-        return `${m}:${String(sec).padStart(2, '0')}`;
-    }
 
     function parseReleaseTags(name: string | null | undefined): string[] {
         if (!name) return [];
@@ -2526,7 +2520,7 @@
                 aria-valuemin="0"
                 aria-valuemax={Math.max(0, Math.floor(duration))}
                 aria-valuenow={Math.max(0, Math.floor(currentTime))}
-                aria-valuetext={live ? t('player.live') : `${fmt(currentTime)} / ${fmt(duration)}`}
+                aria-valuetext={live ? t('player.live') : `${fmtClock(currentTime)} / ${fmtClock(duration)}`}
                 tabindex="0"
                 onmousedown={onSeekBarMouseDown}
                 onmousemove={onSeekBarHover}
@@ -2540,7 +2534,7 @@
                     <i class="played" style:width="{progressPct}%"></i>
                     {#if seekHovering && duration > 0}
                         <span class="peek" style:left="{(seekPreviewTime / duration) * 100}%"
-                            >{fmt(seekPreviewTime)}</span
+                            >{fmtClock(seekPreviewTime)}</span
                         >
                     {/if}
                 </div>
@@ -2595,7 +2589,7 @@
                 {#if live}
                     <span class="time live"><i></i>{t('player.live')}</span>
                 {:else}
-                    <span class="time">{fmt(currentTime)}<small>{fmt(duration)}</small></span>
+                    <PlayTime current={currentTime} {duration} speed={currentSpeed} spread={isMobile} />
                 {/if}
                 <div class="tools">
                     {#if following}
@@ -2760,7 +2754,6 @@
             {duration}
             {clipCreating}
             failed={clipFailed}
-            {fmt}
             onExit={exitClipMode}
             onCreate={createClip}
         />
@@ -3013,12 +3006,6 @@
         font-weight: 600;
         font-variant-numeric: tabular-nums;
     }
-    .time small {
-        margin-left: 8px;
-        color: rgb(255 255 255 / 0.62);
-        font-size: inherit;
-        font-weight: 500;
-    }
     .live {
         display: flex;
         align-items: center;
@@ -3065,10 +3052,6 @@
         flex: 1 0 100%;
         padding: 0;
         font-size: 13px;
-    }
-    .compact .time:not(.live) {
-        display: flex;
-        justify-content: space-between;
     }
     .compact .tools {
         justify-content: space-between;

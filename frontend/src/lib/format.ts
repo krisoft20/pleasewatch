@@ -53,6 +53,10 @@ export function fmtDateTime(value: string | null | undefined): string {
     return parseTime(value)?.toLocaleString(locale(), { dateStyle: 'medium', timeStyle: 'short' }) ?? '';
 }
 
+export function fmtHour(date: Date): string {
+    return date.toLocaleTimeString(locale(), { timeStyle: 'short' });
+}
+
 /** "yesterday" or "3 days ago", then a plain date for older times. */
 export function fmtAgo(value: string | null | undefined): string {
     const date = parseTime(value);

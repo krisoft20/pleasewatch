@@ -9,6 +9,15 @@ export function fmtDuration(seconds: number | null | undefined): string {
     return [h && t('time.h', { n: h }), m && t('time.m', { n: m })].filter(Boolean).join(' ');
 }
 
+/** Place in a video: "1:12" or "1:59:31". */
+export function fmtClock(seconds: number): string {
+    if (Number.isNaN(seconds)) return '0:00';
+    const two = (n: number) => String(Math.floor(n)).padStart(2, '0');
+    const minutes = Math.floor((seconds % HOUR) / MINUTE);
+    const rest = two(seconds % MINUTE);
+    return seconds >= HOUR ? `${Math.floor(seconds / HOUR)}:${two(minutes)}:${rest}` : `${minutes}:${rest}`;
+}
+
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;

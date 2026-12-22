@@ -1,6 +1,7 @@
 <script lang="ts">
     import { fly } from 'svelte/transition';
     import CopyButton from '#lib/components/CopyButton.svelte';
+    import { fmtClock } from '#lib/duration.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { MOTION } from '#lib/motion.ts';
     import Icon from '../Icon.svelte';
@@ -16,7 +17,6 @@
         duration,
         clipCreating,
         failed,
-        fmt,
         onExit,
         onCreate
     }: {
@@ -28,7 +28,6 @@
         duration: number;
         clipCreating: boolean;
         failed: boolean;
-        fmt: (time: number) => string;
         onExit: () => void;
         onCreate: () => void;
     } = $props();
@@ -41,7 +40,7 @@
     <div class="end" role="group" aria-label={name}>
         <span>{name}</span>
         <button class="pw-mini" onclick={() => set(value - STEP)} aria-label={t('player.clip_earlier')}>−</button>
-        <button class="time" onclick={() => set(currentTime)} title={t('player.clip_here')}>{fmt(value)}</button>
+        <button class="time" onclick={() => set(currentTime)} title={t('player.clip_here')}>{fmtClock(value)}</button>
         <button class="pw-mini" onclick={() => set(value + STEP)} aria-label={t('player.clip_later')}>+</button>
     </div>
 {/snippet}
@@ -60,7 +59,7 @@
         {@render end(t('player.clip_from'), clipStart, setStart)}
         {@render end(t('player.clip_to'), clipEnd, setEnd)}
         <button class="pw-btn is-go" disabled={clipCreating || clipEnd <= clipStart} onclick={onCreate}>
-            {clipCreating ? t('player.clip_making') : t('player.clip_make', { time: fmt(clipEnd - clipStart) })}
+            {clipCreating ? t('player.clip_making') : t('player.clip_make', { time: fmtClock(clipEnd - clipStart) })}
         </button>
     {/if}
     <button class="pw-mini" onclick={onExit} aria-label={t('common.close')} title={t('common.close')}>
