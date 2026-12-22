@@ -36,21 +36,25 @@ struct SearchQuery {
 }
 
 #[derive(Deserialize)]
-struct LangQuery {
-    lang: Option<String>,
+pub(crate) struct LangQuery {
+    pub(crate) lang: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct BrowseQuery {
     kind: Option<String>,
     genres: Option<String>,
+    #[serde(default)]
+    sort: tmdb::BrowseSort,
+    #[serde(default)]
+    anime: bool,
     page: Option<i32>,
     lang: Option<String>,
 }
 
-fn lang_or_default(l: Option<String>) -> String {
+pub(crate) fn lang_or_default(l: Option<String>) -> String {
     l.filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "en-US".into())
+        .unwrap_or_else(|| tmdb::DEFAULT_LANG.into())
 }
 
 fn parse_genre_ids(raw: Option<String>) -> Vec<i64> {
@@ -429,10 +433,14 @@ async fn handle_discover_browse(
         return error_resp(StatusCode::SERVICE_UNAVAILABLE, "tmdb not configured");
     }
     let lang = lang_or_default(q.lang);
-    let ids = parse_genre_ids(q.genres);
+    let filter = tmdb::BrowseFilter {
+        genres: parse_genre_ids(q.genres),
+        sort: q.sort,
+        anime: q.anime,
+    };
     let page = q.page.unwrap_or(1);
 
-    match tmdb::browse(&key, &kind, &ids, page, &lang).await {
+    match tmdb::browse(&key, &kind, filter, page, &lang).await {
         Ok(items) => (
             [(axum::http::header::CACHE_CONTROL, "private, max-age=900")],
             Json(items),

@@ -1,4 +1,5 @@
 import { currentLang } from './i18n';
+import type { DiscoverSort } from '#lib/nav.ts';
 
 function tmdbLang(): string {
     switch (currentLang()) {
@@ -1058,7 +1059,7 @@ export const api = {
 
     listMediaProgress: (media_id: string) => request<WatchProgress[]>(`/api/media/${media_id}/progress`),
 
-    continueWatching: () => request<ContinueItem[]>('/api/watch/continue'),
+    continueWatching: () => request<ContinueItem[]>(`/api/watch/continue?lang=${tmdbLang()}`),
 
     watchSummary: () => request<ProgressSummary[]>('/api/watch/summary'),
 
@@ -1120,10 +1121,14 @@ export const api = {
 
     discoverGenres: () => request<DiscoverGenresResponse>(`/api/discover/genres?lang=${tmdbLang()}`),
 
-    discoverBrowse: (kind: 'movie' | 'tv', genres: number[], page = 1) => {
-        const qs = new URLSearchParams({ kind, page: String(page), lang: tmdbLang() });
-        if (genres.length) qs.set('genres', genres.join(','));
-        return request<TmdbSearchItem[]>(`/api/discover/browse?${qs.toString()}`);
+    discoverBrowse: (
+        kind: 'movie' | 'tv',
+        { genre, sort, anime, page }: { genre: number | null; sort: DiscoverSort; anime: boolean; page: number }
+    ) => {
+        const qs = new URLSearchParams({ kind, sort, page: String(page), lang: tmdbLang() });
+        if (genre) qs.set('genres', String(genre));
+        if (anime) qs.set('anime', 'true');
+        return request<TmdbSearchItem[]>(`/api/discover/browse?${qs}`);
     },
 
     tmdbSimilar: (kind: string, tmdb_id: number) =>
@@ -1408,6 +1413,10 @@ export const api = {
             method: 'POST',
             body: JSON.stringify(body)
         }),
+
+    /** Sets the order in which downloads take their turn. The first one goes first. */
+    orderDownloads: (ids: string[]) =>
+        request<void>('/api/downloads/order', { method: 'PUT', body: JSON.stringify({ ids }) }),
 
     cancelDownload: (id: string) => request<void>(`/api/downloads/${id}`, { method: 'DELETE' }),
 

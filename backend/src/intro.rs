@@ -4,10 +4,14 @@ use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
+/// Seasons compared at the same time.
+pub const WIDTH: usize = 1;
 static INTRO_SEM: tokio::sync::OnceCell<Semaphore> = tokio::sync::OnceCell::const_new();
 
 async fn intro_sem() -> &'static Semaphore {
-    INTRO_SEM.get_or_init(|| async { Semaphore::new(1) }).await
+    INTRO_SEM
+        .get_or_init(|| async { Semaphore::new(WIDTH) })
+        .await
 }
 
 const CHUNK_SECS: f64 = 0.128;

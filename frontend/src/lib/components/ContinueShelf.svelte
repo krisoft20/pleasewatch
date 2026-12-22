@@ -1,9 +1,8 @@
 <script lang="ts">
     import { api, type ContinueItem } from '#lib/api.ts';
-    import { fmtDuration } from '#lib/duration.ts';
+    import { continueLines } from '#lib/continueText.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { percent, watchHref } from '#lib/resume.ts';
-    import { desk } from '#lib/viewport.svelte.ts';
     import Icon from './Icon.svelte';
     import Scroller from './Scroller.svelte';
 
@@ -12,12 +11,6 @@
     const HOVER_MS = 200;
     /** Start of the file requested on hover, so playback begins sooner. */
     const WARMUP_RANGE = 'bytes=0-65535';
-    const ROWS = { desk: 2, phone: 3 };
-    /** Up to this many cards fit in a single row. */
-    const ONE_ROW = 3;
-
-    const rows = $derived(items.length <= ONE_ROW ? 1 : desk.current ? ROWS.desk : ROWS.phone);
-
     const warmed = new Set<string>();
     let hoverTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -41,17 +34,6 @@
         }
     }
 
-    function episode(item: ContinueItem): string {
-        if (item.episode_season == null || item.episode_number == null) return '';
-        return t('cw.season_ep', { s: item.episode_season, e: item.episode_number });
-    }
-
-    function time(item: ContinueItem): string {
-        if (item.position === 0) return t('cw.next_up');
-        const left = fmtDuration(item.duration - item.position);
-        return left && t('cw.left', { t: left });
-    }
-
     function still(item: ContinueItem): string {
         if (item.position === 0 && item.episode_still_url) return item.episode_still_url;
         return api.thumbUrl(item.episode_id ?? item.media_id, item.position);
@@ -59,7 +41,7 @@
 </script>
 
 {#if items.length > 0}
-    <section style:--rows={rows}>
+    <section>
         <h2 class="pw-h2">{t('shelves.continue')}</h2>
         <Scroller class="cw-row">
             {#each items as item (item.media_id)}
@@ -86,7 +68,7 @@
                         </span>
                         <span class="text">
                             <b class="pw-cut">{item.media_title}</b>
-                            {#each [episode(item), time(item)].filter(Boolean) as line (line)}
+                            {#each continueLines(item) as line (line)}
                                 <small class="pw-cut">{line}</small>
                             {/each}
                         </span>
@@ -109,12 +91,13 @@
     }
     section :global(.cw-row) {
         display: grid;
-        grid-auto-columns: min(268px, 82vw);
+        grid-auto-columns: min(330px, 86vw);
         grid-auto-flow: column;
-        grid-template-rows: repeat(var(--rows), auto);
         gap: 10px;
     }
     .card {
+        --still-w: 142px;
+        --still-h: 80px;
         position: relative;
         /* The column sets the width, also on phones, where other rows have narrow cards */
         width: auto !important;
@@ -126,7 +109,7 @@
     }
     a {
         display: grid;
-        grid-template-columns: 104px minmax(0, 1fr);
+        grid-template-columns: var(--still-w) minmax(0, 1fr);
         align-items: center;
         gap: 12px;
         padding-right: 12px;
@@ -141,7 +124,7 @@
     }
     .still {
         position: relative;
-        height: 70px;
+        height: var(--still-h);
         overflow: hidden;
         border-radius: 8px 0 0 8px;
         background: var(--pw-up2) center / cover;
@@ -151,21 +134,36 @@
         height: 100%;
         object-fit: cover;
     }
+    /* A small sign in the corner, so the picture stays clear. On hover it grows in the middle. */
     .play {
+        --size: 36px;
+        --left: 6px;
+        --bottom: 9px;
         position: absolute;
-        inset: 0;
+        bottom: var(--bottom);
+        left: var(--left);
         display: grid;
-        width: 34px;
-        height: 34px;
-        margin: auto;
+        width: var(--size);
+        height: var(--size);
         place-items: center;
         border-radius: 50%;
-        background: rgb(17 18 20 / 0.72);
+        background: rgb(17 18 20 / 0.6);
         color: #fff;
+        scale: 0.6;
+        transform-origin: 0 100%;
+        transition:
+            translate var(--pw-medium) var(--pw-ease),
+            scale var(--pw-medium) var(--pw-ease),
+            background var(--pw-fast),
+            color var(--pw-fast);
     }
-    a:hover .play {
+    a:hover .play,
+    a:focus-visible .play {
         background: var(--pw-accent);
         color: var(--pw-on-accent);
+        scale: 1;
+        translate: calc((var(--still-w) - var(--size)) / 2 - var(--left))
+            calc(var(--bottom) - (var(--still-h) - var(--size)) / 2);
     }
     .text {
         min-width: 0;

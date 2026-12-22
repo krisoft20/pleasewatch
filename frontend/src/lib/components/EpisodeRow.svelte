@@ -1,9 +1,6 @@
-<script lang="ts" module>
-    export type EpisodeState = 'ready' | 'processing' | 'downloading' | 'missing';
-</script>
-
 <script lang="ts">
     import { fmtDuration } from '#lib/duration.ts';
+    import { episodeTone, TONES, type EpisodeState } from '#lib/episodeTone.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { percent } from '#lib/resume.ts';
     import Icon from './Icon.svelte';
@@ -59,19 +56,21 @@
     const watched = $derived(progress?.completed === true);
     const pct = $derived(progress ? percent(progress.position, progress.duration) : 0);
     const started = $derived(!watched && !!progress && progress.position > STARTED_AFTER_S && pct < NEARLY_DONE_PCT);
-    /** Under the title: what is going on now, then the length and the synopsis. */
-    const lead = $derived(
-        status === 'downloading'
-            ? downloadStats
-            : status === 'missing' && airs
-              ? airs
-              : started
-                ? t('cw.left', { t: fmtDuration(progress!.duration - progress!.position) })
-                : fmtDuration(duration)
+    const tone = $derived(episodeTone(status, watched, !!airs));
+    /** On the coloured tag: the state, or the exact number when there is one. */
+    const word = $derived(
+        status === 'processing'
+            ? t('dl.processing')
+            : status === 'downloading'
+              ? `${downloadPercent}%`
+              : tone === 'soon'
+                ? airs
+                : started
+                  ? t('cw.left', { t: fmtDuration(progress!.duration - progress!.position) })
+                  : t(TONES[tone].label)
     );
-    const live = $derived(
-        status === 'processing' ? t('dl.processing') : status === 'downloading' ? `${downloadPercent}%` : ''
-    );
+    /** After the tag: transfer speed or length, then the synopsis. */
+    const facts = $derived([status === 'downloading' ? downloadStats : fmtDuration(duration), overview]);
 
     let justTicked = $state(false);
 
@@ -84,6 +83,7 @@
 {#snippet picture()}
     {#if still}<img src={still} alt="" loading="lazy" decoding="async" />{/if}
     {#if status === 'ready'}<span class="play"><Icon name="play" class="w-5 h-5" /></span>{/if}
+    {#if watched}<span class="done"><Icon name="check-alt" class="w-3 h-3" strokeWidth={3.4} /></span>{/if}
     {#if status === 'downloading'}
         <span class="pw-progress"><i style:width="{downloadPercent}%"></i></span>
     {:else if started}
@@ -93,14 +93,13 @@
 
 {#snippet words()}
     <b class="pw-cut">{title}</b>
-    <small class="pw-cut" title={overview}>
-        {#if lead}<span class:now={started || status === 'downloading'}>{lead}</span>{/if}{#if lead && overview}<span
-                class="dot">·</span
-            >{/if}{overview ?? ''}
+    <small title={overview}>
+        <span class="pw-tag is-toned"><Icon name={TONES[tone].icon} class="w-3 h-3" strokeWidth={3} />{word}</span>
+        <span class="pw-cut">{facts.filter(Boolean).join(' · ')}</span>
     </small>
 {/snippet}
 
-<div class="ep {status}" class:watched class:next style:--i={index}>
+<div class="ep {tone}" class:next style:--i={index} style:--tone={TONES[tone].color}>
     <span class="nr">{number}</span>
     {#if href}
         <a class="go" {href} data-sveltekit-replacestate>
@@ -113,7 +112,6 @@
             <span class="words">{@render words()}</span>
         </div>
     {/if}
-    {#if live}<span class="live">{live}</span>{/if}
     <span class="tools">
         {#if status === 'ready'}
             {#if canManage}
@@ -134,14 +132,20 @@
                 aria-label={watched ? t('media.mark_unwatched') : t('media.mark_watched')}
                 title={watched ? t('media.mark_unwatched') : t('media.mark_watched')}
             >
-                <Icon name="check-alt" class="w-[18px] h-[18px]" strokeWidth={2.2} />
+                <Icon name={watched ? 'check-alt' : 'eye'} class="w-[18px] h-[18px]" strokeWidth={2.4} />
             </button>
         {:else if status === 'downloading' && canManage}
             <button onclick={onCancel} aria-label={t('media.cancel_download')} title={t('media.cancel_download')}>
                 <Icon name="close" class="w-4 h-4" strokeWidth={2} />
             </button>
         {:else if status === 'missing'}
-            <button onclick={onDownload} aria-label={t('media.download_episode')} title={t('media.download_episode')}>
+            <button
+                class:quiet={tone === 'soon'}
+                class:get={tone === 'missing'}
+                onclick={onDownload}
+                aria-label={t('media.download_episode')}
+                title={t('media.download_episode')}
+            >
                 <Icon name="download" class="w-[18px] h-[18px]" strokeWidth={1.8} />
             </button>
         {/if}
@@ -235,30 +239,39 @@
         font-weight: 550;
     }
     small {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 4px;
         color: var(--pw-fg-dim);
         font-size: 12.5px;
     }
-    .dot {
-        margin-inline: 6px;
-    }
-    .now,
-    .live,
     .next b {
-        color: var(--pw-accent);
+        color: var(--pw-active-fg);
     }
-    .live {
-        flex: none;
-        font-size: 13px;
-        font-weight: 600;
-        font-variant-numeric: tabular-nums;
+    /* Only what can be played keeps the full picture and a bright title */
+    .ep:not(.ready) b {
+        color: var(--pw-fg-soft);
+        font-weight: 500;
     }
-    .watched b,
-    .missing b {
-        color: var(--pw-fg-dim);
+    .watched img {
+        opacity: 0.55;
     }
-    .watched img,
-    .missing img {
-        opacity: 0.5;
+    :is(.missing, .soon) img {
+        filter: grayscale(1);
+        opacity: 0.45;
+    }
+    .done {
+        position: absolute;
+        right: 5px;
+        bottom: 5px;
+        display: grid;
+        width: 18px;
+        height: 18px;
+        place-items: center;
+        border-radius: 50%;
+        background: var(--pw-ok);
+        color: var(--pw-on-accent);
     }
     .tools {
         display: flex;
@@ -284,8 +297,9 @@
         background: var(--pw-up2);
         color: #fff;
     }
-    .tick[aria-pressed='true'] {
-        color: var(--pw-ok);
+    .tick[aria-pressed='true'],
+    .get {
+        color: var(--tone);
     }
     .pop {
         animation: pop 0.42s var(--pw-ease);

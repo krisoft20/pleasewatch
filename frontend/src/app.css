@@ -24,8 +24,18 @@
     --pw-surface: rgba(255, 255, 255, 0.025);
     --pw-accent: oklch(0.7 0.145 252);
     --pw-on-accent: #07111d;
+    /* Open item in a menu, and the same colour for its icon and count */
+    --pw-active: color-mix(in oklch, var(--pw-accent) 20%, transparent);
+    --pw-active-fg: oklch(0.8 0.11 252);
+    /* Picked cover: a frame with a dark gap, drawn inside, because rows cut off what sticks out */
+    --pw-picked: inset 0 0 0 3px var(--pw-accent), inset 0 0 0 6px var(--pw-bg);
     --pw-ok: oklch(0.76 0.13 155);
     --pw-danger: oklch(0.72 0.16 25);
+    /* On the way to the disk, and not released yet */
+    --pw-loading: oklch(0.82 0.11 200);
+    --pw-soon: oklch(0.76 0.12 300);
+    /* Name of the group that made a release */
+    --pw-group: oklch(0.8 0.12 50);
     /* Finished titles */
     --pw-live: #ff6b5e;
     --pw-star: #ffc94d;
@@ -272,8 +282,8 @@ input {
 .pw-sq:hover,
 .pw-sq[aria-expanded='true'],
 .pw-sq[aria-pressed='true'] {
-    background: var(--pw-up2);
-    color: #fff;
+    background: var(--pw-active);
+    color: var(--pw-active-fg);
 }
 .pw-sq .pw-avatar-dot {
     top: 1px;
@@ -410,8 +420,8 @@ select {
     color: var(--pw-fg);
 }
 .pw-tool:is([aria-pressed='true'], [aria-expanded='true']) {
-    background: color-mix(in oklab, var(--pw-accent) 18%, transparent);
-    color: var(--pw-accent);
+    background: var(--pw-active);
+    color: var(--pw-active-fg);
 }
 .pw-tool:disabled {
     opacity: 0.35;
@@ -481,6 +491,16 @@ select {
     color: var(--pw-fg-soft);
     font-size: 12.5px;
     font-weight: 500;
+}
+/* Tag in the colour from --tone, with or without an icon */
+.pw-tag.is-toned {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: color-mix(in oklch, var(--tone) 17%, transparent);
+    color: var(--tone);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 /* Dot and word: connected, failed, off */
@@ -897,6 +917,8 @@ select {
     margin-left: auto;
 }
 .pw-tab {
+    position: relative;
+    isolation: isolate;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -918,8 +940,7 @@ select {
     flex: none;
 }
 .pw-tab[aria-current] {
-    background: var(--pw-up2);
-    color: #fff;
+    color: var(--pw-on-accent);
 }
 .pw-tab:not([aria-current]) > span {
     display: none;
@@ -1052,7 +1073,7 @@ select {
     scale: 0.96;
 }
 .pw-chip.is-active {
-    background: var(--pw-up2);
+    background: var(--pw-active);
     color: #fff;
 }
 .pw-chip-n {
@@ -1112,7 +1133,7 @@ select {
     border-radius: 7px;
 }
 .pw-shelf :is(.pw-row-scroll, .cell) > a[aria-current] .cover {
-    box-shadow: inset 0 0 0 3px var(--pw-accent);
+    box-shadow: var(--pw-picked);
 }
 .pw-shelf :is(.pw-row-scroll, .cell) > a[aria-current] .cover > img {
     opacity: 0.55;
@@ -1317,7 +1338,7 @@ select {
     background: var(--pw-up);
 }
 .pw-season-tab[aria-pressed='true'] {
-    background: var(--pw-up2);
+    background: var(--pw-active);
     color: #fff;
 }
 .pw-season-tab:focus-visible {
@@ -1348,7 +1369,7 @@ select {
 }
 .pw-episodes {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
     gap: 2px 24px;
     margin-inline: -8px;
 }

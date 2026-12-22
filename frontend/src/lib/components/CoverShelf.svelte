@@ -6,6 +6,8 @@
         href: string;
         title: string;
         sub?: string | null;
+        /** Rating from 0 to 10, drawn with a star. */
+        score?: number | null;
         /** Short green word next to the line under the title. */
         mark?: string;
         cover: string | null | undefined;
@@ -71,9 +73,11 @@
             eager={i < EAGER}
         />
         <b class="pw-cut">{item.title}</b>
-        {#if item.sub || item.mark}
+        {#if item.sub || item.mark || item.score}
             <small class="pw-cut"
-                >{item.sub ?? ''}{#if item.mark}<span>{item.mark}</span>{/if}</small
+                >{item.sub ?? ''}{#if item.score}<i class="score">★ {item.score.toFixed(1)}</i>{/if}{#if item.mark}<span
+                        >{item.mark}</span
+                    >{/if}</small
             >
         {/if}
     </a>
@@ -117,6 +121,11 @@
 {/if}
 
 <style>
+    .score {
+        margin-left: 7px;
+        color: var(--pw-star);
+        font-style: normal;
+    }
     .all {
         display: inline-flex;
         align-items: center;

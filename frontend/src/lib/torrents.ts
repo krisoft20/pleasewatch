@@ -26,6 +26,21 @@ const AHEAD = { offered: 6, checked: 12 };
 const QUALITIES = ['2160p', '1080p', '720p', '480p'];
 export const NO_QUALITY = 'other';
 
+/** Colours of the quality tags, the best one is the warmest. */
+const QUALITY_TONES: Record<string, string> = {
+    '2160p': 'var(--pw-star)',
+    '1080p': 'var(--pw-ok)',
+    '720p': 'var(--pw-active-fg)'
+};
+export const qualityTone = (quality: string | null) => QUALITY_TONES[quality ?? ''] ?? 'var(--pw-fg-dim)';
+
+/** Below this number of seeds a download is likely to be slow. */
+const FEW_SEEDS = 10;
+export function seedsTone(seeds: number): string {
+    if (seeds === 0) return 'var(--pw-danger)';
+    return seeds < FEW_SEEDS ? 'var(--pw-star)' : 'var(--pw-ok)';
+}
+
 export const releaseKey = (release: TorrentOption) => release.provider_id || release.magnet;
 export const qualityOf = (release: TorrentOption) => release.quality ?? NO_QUALITY;
 export const isHuge = (release: TorrentOption, oneEpisode: boolean) =>

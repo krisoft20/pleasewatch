@@ -3,14 +3,7 @@
     import { fade } from 'svelte/transition';
     import { goto, afterNavigate } from '$app/navigation';
     import { page } from '$app/state';
-    import {
-        api,
-        type ContinueItem,
-        type DiscoverResponse,
-        type Media,
-        type TmdbSearchItem,
-        type User
-    } from '#lib/api.ts';
+    import { api, type ContinueItem, type Media, type User } from '#lib/api.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { category } from '#lib/category.svelte.ts';
     import { downloads } from '#lib/downloads.svelte.ts';
@@ -23,9 +16,7 @@
     import LibraryBrowser from '#lib/components/LibraryBrowser.svelte';
     import ContinueShelf from '#lib/components/ContinueShelf.svelte';
     import DownloadShelf from '#lib/components/DownloadShelf.svelte';
-    import DiscoverHero from '#lib/components/DiscoverHero.svelte';
-    import DiscoverBrowsePanel from '#lib/components/DiscoverBrowsePanel.svelte';
-    import TmdbShelf from '#lib/components/TmdbShelf.svelte';
+    import DiscoverHome from '#lib/components/discover/DiscoverHome.svelte';
     import BooksHome from '#lib/components/BooksHome.svelte';
     import EmptyState from '#lib/components/EmptyState.svelte';
     import MangaHome from '#lib/components/MangaHome.svelte';
@@ -33,7 +24,7 @@
     import TvShelf from '#lib/components/TvShelf.svelte';
     import WhatsNew from '#lib/components/WhatsNew.svelte';
     import { askRemoveTitle } from '#lib/questions.ts';
-    import MediaCollection from '#lib/components/MediaCollection.svelte';
+    import CollectionHome from '#lib/components/collection/CollectionHome.svelte';
 
     let user = $state<User | null>(null);
     /** Time after which this list is loaded again when the window gets focus. */
@@ -41,54 +32,9 @@
 
     let continueItems = $state<ContinueItem[]>([]);
     let progress = $state<Record<string, number>>({});
-    let discover = $state<DiscoverResponse | null>(null);
-    let discoverLoading = $state(false);
-    let similarShelves = $state<{ title: string; items: TmdbSearchItem[] }[]>([]);
 
     const cat = $derived(category.current);
     const tab = $derived(currentTab(cat, page.url));
-
-    $effect(() => {
-        if (category.current !== 'video') return;
-        if (tab === 'discover' && !discover && !discoverLoading) {
-            discoverLoading = true;
-            api.discover()
-                .then((d) => {
-                    discover = d;
-                })
-                .catch((e) => {
-                    console.error('[discover] failed', e);
-                })
-                .finally(() => {
-                    discoverLoading = false;
-                });
-
-            loadSimilarShelves();
-        }
-    });
-
-    async function loadSimilarShelves() {
-        try {
-            const cw = continueItems.length > 0 ? continueItems : await api.continueWatching().catch(() => []);
-            const candidates = cw.filter((c) => c.tmdb_id != null).slice(0, 2);
-            const prefix = t('discover.because_you_watched');
-            const shelves: { title: string; items: TmdbSearchItem[] }[] = [];
-            for (const it of candidates) {
-                const kind = it.media_type === 'tv' ? 'tv' : 'movie';
-                try {
-                    const sim = await api.tmdbSimilar(kind, it.tmdb_id!);
-                    if (sim.length > 0) {
-                        shelves.push({ title: `${prefix} ${it.media_title}`, items: sim });
-                    }
-                } catch {}
-            }
-            similarShelves = shelves;
-        } catch {}
-    }
-
-    function openDiscoverItem(item: TmdbSearchItem) {
-        goto(titleHref(item.media_type, item.tmdb_id));
-    }
 
     onMount(async () => {
         try {
@@ -122,7 +68,6 @@
     }
 
     function reloadAll() {
-        discover = null;
         return Promise.all([refreshContinue(true), loadProgress()]);
     }
 
@@ -217,26 +162,9 @@
                         </LibraryBrowser>
                     {/if}
                 {:else if tab === 'personal'}
-                    {#key refresher.count}<MediaCollection />{/key}
+                    {#key refresher.count}<CollectionHome positions={continueItems} />{/key}
                 {:else if tab === 'discover'}
-                    {#if discoverLoading && !discover}
-                        <EmptyState loading />
-                    {:else if discover}
-                        <DiscoverHero items={discover.trending} />
-                        <DiscoverBrowsePanel onOpen={openDiscoverItem} />
-                        <div class="pw-section pw-section-tight">
-                            <TmdbShelf title={t('discover.trending')} items={discover.trending} />
-                            <TmdbShelf title={t('discover.popular_movies')} items={discover.popular_movies} />
-                            <TmdbShelf title={t('discover.popular_tv')} items={discover.popular_tv} />
-                            <TmdbShelf title={t('discover.top_rated_movies')} items={discover.top_rated_movies} />
-                            <TmdbShelf title={t('discover.top_rated_tv')} items={discover.top_rated_tv} />
-                            {#each similarShelves as shelf (shelf.title)}
-                                <TmdbShelf title={shelf.title} items={shelf.items} />
-                            {/each}
-                        </div>
-                    {:else}
-                        <EmptyState icon="compass" title={t('common.load_failed')} body={t('common.try_again')} />
-                    {/if}
+                    {#key refresher.count}<DiscoverHome recent={continueItems} />{/key}
                 {/if}
             </div>
         {/key}

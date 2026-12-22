@@ -19,6 +19,7 @@
         homeHref,
         TABS
     } from '#lib/nav.ts';
+    import ActiveMark from './ActiveMark.svelte';
     import Icon from './Icon.svelte';
     import RefreshButton from './RefreshButton.svelte';
     import UserMenu from './UserMenu.svelte';
@@ -63,11 +64,10 @@
                 <h2>{t('admin.title')}</h2>
                 {#each ADMIN_TABS as item (item.key)}
                     {@const count = adminCounts.byTab[item.key]}
-                    <a
-                        href={adminHref(item.key)}
-                        aria-current={currentAdminTab(page.url) === item.key ? 'page' : undefined}
-                    >
-                        <Icon name={item.icon} class="ico" />{t(item.label)}
+                    {@const on = currentAdminTab(page.url) === item.key}
+                    <a class="view" href={adminHref(item.key)} aria-current={on ? 'page' : undefined}>
+                        {#if on}<ActiveMark group="view" strong />{/if}
+                        <Icon name={item.icon} class="ico" solid />{t(item.label)}
                         {#if count}<em>{count}</em>{/if}
                     </a>
                 {/each}
@@ -75,11 +75,14 @@
         {:else if TABS[cat].length > 0}
             <div class="group">
                 {#each TABS[cat] as item (item.key)}
+                    {@const on = tab === item.key}
                     <a
+                        class="view"
                         href={homeHref(cat, item.key, keptKind(item.key))}
-                        aria-current={tab === item.key ? 'page' : undefined}
+                        aria-current={on ? 'page' : undefined}
                     >
-                        <Icon name={item.icon} class="ico" />{t(item.label)}
+                        {#if on}<ActiveMark group="view" strong />{/if}
+                        <Icon name={item.icon} class="ico" solid />{t(item.label)}
                     </a>
                 {/each}
             </div>
@@ -88,12 +91,14 @@
         <div class="group">
             <h2>{t('cat.video')}</h2>
             {#each [null, ...KINDS] as option (option)}
+                {@const on = filtering && kind === option}
                 <a
                     href={homeHref('video', kindTab, option)}
                     onclick={() => category.set('video')}
-                    aria-current={filtering && kind === option ? 'true' : undefined}
+                    aria-current={on ? 'true' : undefined}
                 >
-                    <Icon name={KIND_ICON[option ?? 'all']} class="ico" />{t(KIND_LABEL[option ?? 'all'])}
+                    {#if on}<ActiveMark group="kind" />{/if}
+                    <Icon name={KIND_ICON[option ?? 'all']} class="ico" solid />{t(KIND_LABEL[option ?? 'all'])}
                     {#if library.loaded}<em>{library.counts[option ?? 'all']}</em>{/if}
                 </a>
             {/each}
@@ -102,11 +107,10 @@
         <div class="group">
             <h2>{t('nav.more')}</h2>
             {#each OTHER_CATEGORIES as option (option)}
-                <button
-                    aria-current={atHome && cat === option ? 'true' : undefined}
-                    onclick={() => openCategory(option)}
-                >
-                    <Icon name={CATEGORY_ICON[option]} class="ico" />{t(`cat.${option}`)}
+                {@const on = atHome && cat === option}
+                <button aria-current={on ? 'true' : undefined} onclick={() => openCategory(option)}>
+                    {#if on}<ActiveMark group="kind" />{/if}
+                    <Icon name={CATEGORY_ICON[option]} class="ico" solid />{t(`cat.${option}`)}
                 </button>
             {/each}
         </div>
@@ -169,6 +173,8 @@
     }
     .group > a,
     .group > button {
+        position: relative;
+        isolation: isolate;
         display: flex;
         align-items: center;
         gap: 12px;
@@ -193,19 +199,21 @@
     .group > button:hover {
         background: var(--pw-up);
     }
-    .group > [aria-current] {
-        background: var(--pw-up2);
-        color: #fff;
-    }
     .group > :hover :global(.ico) {
         color: inherit;
         scale: 1.1;
     }
-    .group > [aria-current] :global(.ico) {
-        color: var(--pw-accent);
+    .group > [aria-current] {
+        background: none;
+        color: #fff;
+        font-weight: 600;
     }
-    .group > [aria-current] :global(.pw-ico-soft) {
-        opacity: 0.45;
+    .group > [aria-current] :is(:global(.ico), em) {
+        color: var(--pw-active-fg);
+    }
+    .group > .view[aria-current],
+    .group > .view[aria-current] :is(:global(.ico), em) {
+        color: var(--pw-on-accent);
     }
     .group :focus-visible {
         outline: 2px solid var(--pw-accent);

@@ -218,6 +218,10 @@ impl Database {
             self.conn
                 .execute("ALTER TABLE episodes ADD COLUMN ready_at TEXT", [])?;
         }
+        if !self.has_column("downloads", "queue_place")? {
+            self.conn
+                .execute("ALTER TABLE downloads ADD COLUMN queue_place INTEGER", [])?;
+        }
         if !self.has_column("media", "source_name")? {
             self.conn
                 .execute("ALTER TABLE media ADD COLUMN source_name TEXT", [])?;
@@ -2787,6 +2791,27 @@ impl Database {
         Ok(())
     }
 
+    /// Saves the order set by users. The first id gets place 0.
+    pub fn save_download_places(&self, places: &[(String, usize)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, place) in places {
+            tx.execute(
+                "UPDATE downloads SET queue_place = ?1 WHERE id = ?2",
+                params![*place as i64, id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn download_places(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, queue_place FROM downloads
+             WHERE queue_place IS NOT NULL AND status NOT IN ('complete', 'cancelled')",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as usize)))?;
+        rows.collect()
+    }
+
     pub fn list_downloads(&self) -> Result<Vec<Download>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, media_id, episode_id, magnet, qbit_hash, status, save_path, title, requested_by, created_at, completed_at
@@ -5155,5 +5180,35 @@ mod tests {
                 .kind,
             "anime"
         );
+    }
+
+    #[test]
+    fn download_places_are_kept_after_a_restart() {
+        let path = std::env::temp_dir().join(format!("pw-places-{}.db", uuid::Uuid::new_v4()));
+        {
+            let db = Database::open(&path).unwrap();
+            db.migrate().unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO media (id, media_type, title) VALUES ('m', 'movie', '')",
+                    [],
+                )
+                .unwrap();
+            for id in ["a", "b", "done"] {
+                db.conn
+                    .execute(
+                        "INSERT INTO downloads (id, media_id, magnet, save_path) VALUES (?1, 'm', '', '')",
+                        params![id],
+                    )
+                    .unwrap();
+            }
+            let places = [("b", 0), ("a", 1), ("done", 2)].map(|(id, at)| (id.to_string(), at));
+            db.save_download_places(&places).unwrap();
+            db.set_download_status("done", "complete").unwrap();
+        }
+        let mut places = Database::open(&path).unwrap().download_places().unwrap();
+        places.sort_by_key(|(_, at)| *at);
+        assert_eq!(places, [("b".to_string(), 0), ("a".to_string(), 1)]);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,4 +1,9 @@
-use crate::{middleware::AuthUser, models::ApiError, AppState};
+use crate::{
+    middleware::AuthUser,
+    models::ApiError,
+    search::{lang_or_default, LangQuery},
+    AppState,
+};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -7,7 +12,7 @@ use axum::{
     Extension, Json, Router,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 const WATCH_TICK_SECONDS: i64 = 15;
 
@@ -126,9 +131,13 @@ async fn handle_tick(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+/// The list is sent without titles and pictures when TMDB takes longer.
+const EPISODE_INFO_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn handle_continue(
     Extension(auth): Extension<AuthUser>,
     State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
 ) -> impl IntoResponse {
     let raw = {
         let db = state.db.lock().await;
@@ -154,33 +163,39 @@ async fn handle_continue(
     if tmdb_key.is_empty() {
         return Json(items).into_response();
     }
+    let lang = lang_or_default(q.lang);
     let mut out = items;
     let mut set = tokio::task::JoinSet::new();
     for (i, item) in out.iter().enumerate() {
-        if item.episode_still_url.is_some() {
-            continue;
-        }
         if let (Some(tid), Some(s), Some(e)) =
             (item.tmdb_id, item.episode_season, item.episode_number)
         {
             let key = tmdb_key.clone();
-            let ep_id = item.episode_id.clone();
+            let lang = lang.clone();
             set.spawn(async move {
-                let eps = crate::tmdb::season(&key, tid, s, "en-US")
+                let season = crate::tmdb::season(&key, tid, s, &lang);
+                let eps = tokio::time::timeout(EPISODE_INFO_TIMEOUT, season)
                     .await
-                    .ok()
-                    .flatten()?;
-                let still = eps.into_iter().find(|x| x.episode_number == e)?.still_url?;
-                Some((i, ep_id, still))
+                    .ok()?
+                    .ok()??;
+                let episode = eps.into_iter().find(|x| x.episode_number == e)?;
+                Some((i, episode))
             });
         }
     }
     let mut fetched = Vec::new();
     while let Some(res) = set.join_next().await {
-        if let Ok(Some((i, ep_id, still))) = res {
-            out[i].episode_still_url = Some(still.clone());
-            if let Some(eid) = ep_id {
-                fetched.push((eid, still));
+        let Ok(Some((i, episode))) = res else {
+            continue;
+        };
+        let item = &mut out[i];
+        if crate::tmdb::has_own_name(&episode) {
+            item.episode_title = Some(episode.name);
+        }
+        if item.episode_still_url.is_none() {
+            item.episode_still_url = episode.still_url;
+            if let (Some(eid), Some(url)) = (&item.episode_id, &item.episode_still_url) {
+                fetched.push((eid.clone(), url.clone()));
             }
         }
     }

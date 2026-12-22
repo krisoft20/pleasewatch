@@ -12,6 +12,7 @@
     import { titleHref } from '#lib/mediaKind.ts';
     import { currentKind, currentTab, homeHref, TABS } from '#lib/nav.ts';
     import { desk } from '#lib/viewport.svelte.ts';
+    import ActiveMark from '#lib/components/ActiveMark.svelte';
     import Crest from '#lib/components/Crest.svelte';
     import Icon from '#lib/components/Icon.svelte';
     import InboxList from '#lib/components/InboxList.svelte';
@@ -422,7 +423,8 @@
                             aria-current={activeTab === tab.key ? 'page' : undefined}
                             aria-label={t(tab.label)}
                         >
-                            <Icon name={tab.icon} class="w-[18px] h-[18px]" strokeWidth={1.8} />
+                            {#if activeTab === tab.key}<ActiveMark group="view" strong />{/if}
+                            <Icon name={tab.icon} class="w-5 h-5" solid />
                             <span>{t(tab.label)}</span>
                         </a>
                     {/each}

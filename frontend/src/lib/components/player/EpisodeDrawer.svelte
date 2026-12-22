@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { episodeName } from '#lib/episodeName.ts';
     import { onMount, tick } from 'svelte';
     import { api } from '#lib/api.ts';
     import FloatPanel from '#lib/components/FloatPanel.svelte';
@@ -116,7 +117,7 @@
                         {#if share > 0 && !watched}<span class="bar" style:width="{share * 100}%"></span>{/if}
                     </span>
                     <span class="text">
-                        <b>{ep.episode}. {meta?.name || ep.title || t('player.episode_n', { n: ep.episode })}</b>
+                        <b>{ep.episode}. {episodeName(ep.episode, meta?.name, ep.title)}</b>
                         <small>
                             {#if ep.status !== 'ready'}
                                 {t('player.episode_missing')}
@@ -165,7 +166,7 @@
         cursor: default;
     }
     [aria-current='true'] {
-        background: color-mix(in oklab, var(--pw-accent) 16%, transparent);
+        background: var(--pw-active);
     }
     .still {
         position: relative;

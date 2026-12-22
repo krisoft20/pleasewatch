@@ -2,7 +2,7 @@
     import Icon from '#lib/components/Icon.svelte';
     import { fmtBytes } from '#lib/format.ts';
     import { plural, t } from '#lib/i18n.svelte.ts';
-    import type { NextRelease } from '#lib/torrents.ts';
+    import { seedsTone, type NextRelease } from '#lib/torrents.ts';
 
     let { items = $bindable() }: { items: NextRelease[] } = $props();
 </script>
@@ -15,7 +15,12 @@
                 <input type="checkbox" bind:checked={item.on} />
                 <span class="box"><Icon name="check-alt" class="w-3.5 h-3.5" strokeWidth={3} /></span>
                 <b>{t('player.episode_n', { n: item.episode })}</b>
-                <small>{fmtBytes(item.release.size)} · {plural('torrents.seeds', item.release.seeds)}</small>
+                <small
+                    >{fmtBytes(item.release.size)} ·
+                    <span style:color={seedsTone(item.release.seeds)}
+                        >{plural('torrents.seeds', item.release.seeds)}</span
+                    ></small
+                >
             </label>
         </li>
     {/each}

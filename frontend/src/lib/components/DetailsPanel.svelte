@@ -9,6 +9,7 @@
         type WatchProgress
     } from '#lib/api.ts';
     import { fmtDuration } from '#lib/duration.ts';
+    import { episodeName } from '#lib/episodeName.ts';
     import { plural, t } from '#lib/i18n.svelte.ts';
     import { titleHref } from '#lib/mediaKind.ts';
     import { MOTION } from '#lib/motion.ts';
@@ -24,6 +25,8 @@
         progress: WatchProgress[];
         detail: TmdbDetail | null;
         similar: TmdbSearchItem[];
+        /** Titles in the season of the next episode, by episode number */
+        titles: Map<number, string>;
     };
 
     /** Holding an arrow key moves through many titles, so requests wait for a pause. */
@@ -66,6 +69,12 @@
         ].filter(Boolean)
     );
 
+    async function seasonTitles(tmdbId: number, show: MediaWithEpisodes, progress: WatchProgress[]) {
+        const at = resumeEpisode(show.episodes, progress);
+        const list = at ? await api.tmdbSeason(tmdbId, at.episode.season).catch(() => []) : [];
+        return new Map(list.map((ep) => [ep.episode_number, ep.name]));
+    }
+
     $effect(() => {
         const { id, media_type, tmdb_id } = item;
         const known = cache.get(id);
@@ -74,14 +83,20 @@
         let stale = false;
         const timer = setTimeout(async () => {
             const kind = media_type === 'movie' ? 'movie' : 'tv';
-            const [media, progress, detail, similar] = await Promise.all([
+            const local = Promise.all([
                 kind === 'tv' ? api.getMedia(id).catch(() => null) : null,
-                api.listMediaProgress(id).catch(() => []),
+                api.listMediaProgress(id).catch(() => [])
+            ]);
+            const [[media, progress], titles, detail, similar] = await Promise.all([
+                local,
+                local.then(([show, done]) =>
+                    show && tmdb_id != null ? seasonTitles(tmdb_id, show, done) : new Map<number, string>()
+                ),
                 tmdb_id == null ? null : api.tmdbDetail(kind, tmdb_id).catch(() => null),
                 tmdb_id == null ? [] : api.tmdbSimilar(kind, tmdb_id).catch(() => [])
             ]);
             if (stale) return;
-            extra = { media, progress, detail, similar };
+            extra = { media, progress, detail, similar, titles };
             cache.set(id, extra);
         }, PAUSE_MS);
         return () => {
@@ -134,7 +149,9 @@
                             href={watchHref(item.id, ep.id)}
                         >
                             <span>{ep.episode}</span>
-                            <span class="pw-cut">{ep.title || t('media.episode_n', { n: ep.episode })}</span>
+                            <span class="pw-cut"
+                                >{episodeName(ep.episode, extra?.titles.get(ep.episode), ep.title)}</span
+                            >
                             <span>{fmtDuration(ep.duration)}</span>
                         </a>
                     {/each}

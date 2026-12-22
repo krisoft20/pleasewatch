@@ -1,18 +1,19 @@
 use crate::{
     middleware::AuthUser,
     models::{ApiError, Download, DownloadRequest, DownloadStatus, TorrentOption},
+    queue::Turns,
     AppState,
 };
 use axum::{
     extract::{Path as AxPath, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{delete, get},
+    routing::{delete, get, put},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const QBIT_CATEGORY: &str = "pleasewatch";
 const POLL_INTERVAL_SECS: u64 = 5;
@@ -23,6 +24,7 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/torrents/search", get(handle_search))
         .route("/api/torrents/indexers", get(handle_indexers))
         .route("/api/downloads", get(handle_list).post(handle_create))
+        .route("/api/downloads/order", put(handle_order))
         .route("/api/downloads/{id}", delete(handle_cancel))
         .route(
             "/api/downloads/{id}/files",
@@ -754,8 +756,8 @@ async fn resolve_media_id(
         return Err("tmdb not configured, cannot auto-create media".into());
     }
     let detail = match kind {
-        "movie" => crate::tmdb::movie(&key, tmdb_id, "en-US").await,
-        _ => crate::tmdb::tv(&key, tmdb_id, "en-US").await,
+        "movie" => crate::tmdb::movie(&key, tmdb_id, crate::tmdb::DEFAULT_LANG).await,
+        _ => crate::tmdb::tv(&key, tmdb_id, crate::tmdb::DEFAULT_LANG).await,
     };
     let detail = match detail {
         Ok(Some(d)) => d,
@@ -839,6 +841,62 @@ async fn handle_cancel(
     }
 
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct QueueOrder {
+    /// Download ids, the first one goes first.
+    ids: Vec<String>,
+}
+
+/// Two reorders at the same time would mix their steps in qBittorrent.
+static QUEUE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The order is shared, so every signed-in user can change it.
+async fn handle_order(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<QueueOrder>,
+) -> impl IntoResponse {
+    let Some(qbit) = state.qbit.lock().await.clone() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "qbit not configured");
+    };
+
+    let _turn = QUEUE_TURN.lock().await;
+    let current = match state.db.lock().await.list_downloads() {
+        Ok(rows) => crate::queue::sorted(rows),
+        Err(e) => {
+            crate::pe!("[downloads] order lookup failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "db error");
+        }
+    };
+    let order = crate::queue::reordered(&body.ids, current);
+
+    let hashes: Vec<String> = order.iter().filter_map(|d| d.qbit_hash.clone()).collect();
+    if let Err(e) = qbit.queue_first(&hashes).await {
+        crate::pe!("[downloads] reorder failed: {e}");
+        return err(StatusCode::BAD_GATEWAY, "qbit rejected the change");
+    }
+
+    let places: Vec<(String, usize)> = order
+        .into_iter()
+        .enumerate()
+        .map(|(place, d)| (d.id, place))
+        .collect();
+    if let Err(e) = state.db.lock().await.save_download_places(&places) {
+        crate::pe!("[downloads] saving the order failed: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "db error");
+    }
+    crate::queue::set_places(places);
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Order saved before the last restart.
+pub async fn load_order(state: &Arc<AppState>) {
+    match state.db.lock().await.download_places() {
+        Ok(places) => crate::queue::set_places(places),
+        Err(e) => crate::pe!("[downloads] loading the order failed: {e}"),
+    }
 }
 
 #[derive(Serialize)]
@@ -995,12 +1053,22 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
         None => return Ok(()),
     };
 
-    let active = {
-        let db = state.db.lock().await;
-        db.list_active_downloads().map_err(|e| e.to_string())?
-    };
+    // The list is read again for each download, because landing one can take minutes
+    // and the order can change in the meantime.
+    let mut handled = std::collections::HashSet::new();
+    loop {
+        let active = {
+            let db = state.db.lock().await;
+            db.list_active_downloads().map_err(|e| e.to_string())?
+        };
+        let next = crate::queue::sorted(active)
+            .into_iter()
+            .find(|d| !handled.contains(&d.id));
+        let Some(mut row) = next else {
+            break;
+        };
+        handled.insert(row.id.clone());
 
-    for mut row in active {
         if row.qbit_hash.is_none() {
             if let Some(h) = lookup_hash_by_path(&qbit, &row.save_path).await {
                 let db = state.db.lock().await;
@@ -1057,6 +1125,7 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
 
         let mut landed_any = false;
         let mut land_failed = false;
+        let mut gave_way = false;
 
         let pack_file_progress: std::collections::HashMap<String, f64> = if is_pack {
             qbit.files(hash)
@@ -1173,23 +1242,28 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
                 }
                 landed_any = true;
                 crate::pi!("[downloads] S{season:02}E{episode:02} ready -> {dest}, subs continue in background");
-                spawn_audio_pregen(dest.clone());
+                spawn_audio_pregen(dest.clone(), Some(row.id.clone()));
 
                 take_subtitles(
                     state,
-                    &ep_id,
-                    &src,
-                    src_probe.as_ref(),
-                    Path::new(&ep_dir),
-                    Some((season, episode)),
-                    media.tmdb_id,
+                    Landed {
+                        owner_id: &ep_id,
+                        src: &src,
+                        probe: src_probe.as_ref(),
+                        dest_dir: Path::new(&ep_dir),
+                        se: Some((season, episode)),
+                        tmdb_id: media.tmdb_id,
+                        download: Some(&row.id),
+                    },
                 )
                 .await;
 
                 let s_intro = state.clone();
                 let mid_intro = row.media_id.clone();
                 let season_intro = season;
+                let download = row.id.clone();
                 tokio::spawn(async move {
+                    let _turn = INTRO_TURNS.take(Some(&download)).await;
                     let saved =
                         crate::intro::detect_for_season(&s_intro, &mid_intro, season_intro).await;
                     if saved > 0 {
@@ -1198,6 +1272,12 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
                         );
                     }
                 });
+
+                if earlier_is_complete(state, &qbit, &row.id).await {
+                    crate::pi!("[downloads] {} gives way to an earlier download", row.id);
+                    gave_way = true;
+                    break;
+                }
             }
         } else {
             let Some(src) = pick_video_file(Path::new(&info.content_path)) else {
@@ -1288,16 +1368,19 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
                 "[downloads] '{}' ready -> {dest}, subs continue in background",
                 info.name
             );
-            spawn_audio_pregen(dest.clone());
+            spawn_audio_pregen(dest.clone(), Some(row.id.clone()));
 
             take_subtitles(
                 state,
-                &owner_id,
-                &src,
-                src_probe.as_ref(),
-                Path::new(&dest_dir),
-                ep_se,
-                media.tmdb_id,
+                Landed {
+                    owner_id: &owner_id,
+                    src: &src,
+                    probe: src_probe.as_ref(),
+                    dest_dir: Path::new(&dest_dir),
+                    se: ep_se,
+                    tmdb_id: media.tmdb_id,
+                    download: Some(&row.id),
+                },
             )
             .await;
         }
@@ -1310,6 +1393,11 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
         if landed_any && is_series {
             let db = state.db.lock().await;
             let _ = db.update_media_status(&row.media_id, "ready");
+        }
+
+        // The next poll goes on with the episodes left in the pack.
+        if gave_way {
+            continue;
         }
 
         let videos_done = if is_pack {
@@ -1358,6 +1446,32 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Whether a download with a better place has finished and waits to be landed.
+async fn earlier_is_complete(
+    state: &Arc<AppState>,
+    qbit: &crate::qbit::Qbit,
+    download_id: &str,
+) -> bool {
+    let active = {
+        let db = state.db.lock().await;
+        db.list_active_downloads().unwrap_or_default()
+    };
+    for d in crate::queue::sorted(active) {
+        if d.id == download_id {
+            break;
+        }
+        let Some(hash) = &d.qbit_hash else {
+            continue;
+        };
+        if let Ok(Some(t)) = qbit.get(hash).await {
+            if crate::qbit::Qbit::is_complete(&t) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_video_basename(name: &str) -> bool {
@@ -1687,9 +1801,14 @@ fn saved_sub_label(track: &crate::ffmpeg::SubtitleTrack, n: usize) -> String {
 const WANTED_SUB_LANGS: &[&str] = &["en", "pl"];
 /// Videos whose subtitles are worked on at the same time after landing. The work
 /// is mostly OCR and whisper, already capped by the job slots in ffmpeg.rs; one at
-/// a time keeps episodes in arrival order.
-const SUBS_QUEUE_WIDTH: usize = 1;
-static SUBS_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SUBS_QUEUE_WIDTH);
+/// a time keeps the order set by users, and episodes of a pack in arrival order.
+const SUBS_WIDTH: usize = 1;
+static SUBS_TURNS: Turns = Turns::new(SUBS_WIDTH);
+/// Seasons compared for intros at the same time, the same number as in intro.rs.
+static INTRO_TURNS: Turns = Turns::new(crate::intro::WIDTH);
+/// Audio conversion uses all job slots in ffmpeg.rs.
+static AUDIO_TURNS: LazyLock<Turns> =
+    LazyLock::new(|| Turns::new(crate::ffmpeg::slot_count() as usize));
 
 /// An image subtitle track copied out of the source, waiting for OCR.
 struct ImageTrack {
@@ -1699,21 +1818,36 @@ struct ImageTrack {
     is_default: bool,
 }
 
+/// A video moved to its place in the library.
+struct Landed<'a> {
+    /// Episode id, or media id for a movie.
+    owner_id: &'a str,
+    /// File in the torrent or upload folder.
+    src: &'a Path,
+    probe: Option<&'a crate::ffmpeg::MediaProbe>,
+    dest_dir: &'a Path,
+    se: Option<(i32, i32)>,
+    tmdb_id: Option<i64>,
+    /// Download the video comes from, sets the place of its jobs.
+    download: Option<&'a str>,
+}
+
 /// Subtitles for a video just landed in `dest_dir`. Tracks are read out of the
 /// source now, while the torrent's files are still on disk. OCR of image tracks
 /// and fetching and syncing missing languages need only the landed files, so they
 /// are queued and the poller goes on to the next download.
-async fn take_subtitles(
-    state: &Arc<AppState>,
-    owner_id: &str,
-    src: &Path,
-    src_probe: Option<&crate::ffmpeg::MediaProbe>,
-    dest_dir: &Path,
-    se: Option<(i32, i32)>,
-    tmdb_id: Option<i64>,
-) {
+async fn take_subtitles(state: &Arc<AppState>, video: Landed<'_>) {
+    let Landed {
+        owner_id,
+        src,
+        probe,
+        dest_dir,
+        se,
+        tmdb_id,
+        download,
+    } = video;
     state.subs_busy.lock().await.insert(owner_id.to_string());
-    let tracks = src_probe.map_or(&[][..], |p| p.subtitle_tracks.as_slice());
+    let tracks = probe.map_or(&[][..], |p| p.subtitle_tracks.as_slice());
     let images = copy_subtitle_tracks(state, owner_id, tracks, src, &dest_dir.join("subs")).await;
     if let Some(parent) = src.parent() {
         import_sidecar_subs(state, owner_id, parent, dest_dir, se).await;
@@ -1721,8 +1855,9 @@ async fn take_subtitles(
 
     let state = state.clone();
     let owner_id = owner_id.to_string();
+    let download = download.map(str::to_string);
     tokio::spawn(async move {
-        let _turn = SUBS_QUEUE.acquire().await;
+        let _turn = SUBS_TURNS.take(download.as_deref()).await;
         ocr_image_tracks(&state, &owner_id, images).await;
         if let Some(tmdb_id) = tmdb_id {
             fetch_missing_subs(&state, &owner_id, tmdb_id, se).await;
@@ -2412,24 +2547,28 @@ pub async fn ingest_local(
         let _ = db.update_media_status(&media.id, "ready");
     }
 
-    spawn_audio_pregen(dest);
+    spawn_audio_pregen(dest, None);
 
     take_subtitles(
         state,
-        &owner_id,
-        src,
-        src_probe.as_ref(),
-        Path::new(&dest_dir),
-        ep_se,
-        media.tmdb_id,
+        Landed {
+            owner_id: &owner_id,
+            src,
+            probe: src_probe.as_ref(),
+            dest_dir: Path::new(&dest_dir),
+            se: ep_se,
+            tmdb_id: media.tmdb_id,
+            download: None,
+        },
     )
     .await;
 
     Ok(owner_id)
 }
 
-fn spawn_audio_pregen(dest: String) {
+fn spawn_audio_pregen(dest: String, download: Option<String>) {
     tokio::spawn(async move {
+        let _turn = AUDIO_TURNS.take(download.as_deref()).await;
         let path = std::path::Path::new(&dest);
         let count = crate::stream::audio_track_count(path).await;
         if count == 0 {

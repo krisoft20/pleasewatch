@@ -25,11 +25,14 @@
     import CollectionControl from '#lib/components/CollectionControl.svelte';
     import TmdbShelf from '#lib/components/TmdbShelf.svelte';
     import ShareButton from '#lib/components/ShareButton.svelte';
-    import EpisodeRow, { type EpisodeState } from '#lib/components/EpisodeRow.svelte';
+    import EpisodeRow from '#lib/components/EpisodeRow.svelte';
+    import SeasonSummary from '#lib/components/SeasonSummary.svelte';
     import Icon from '#lib/components/Icon.svelte';
     import TitleHero from '#lib/components/TitleHero.svelte';
     import { downloads, type DownloadUpdate } from '#lib/downloads.svelte.ts';
     import { episodeCode, seasonCode } from '#lib/episodeCode.ts';
+    import { episodeName } from '#lib/episodeName.ts';
+    import { episodeTone, type EpisodeState } from '#lib/episodeTone.ts';
     import { i18n, plural, t } from '#lib/i18n.svelte.ts';
     import { titleFacts, titlePages } from '#lib/titlePages.ts';
     import { refresher } from '#lib/refresher.svelte.ts';
@@ -789,6 +792,28 @@
     const seasonComplete = $derived(
         activeSeason !== null && expectedEps > 0 && readyInSeason(activeSeason) >= expectedEps
     );
+    /** The open season, with the state of each episode. */
+    const rows = $derived(
+        episodes.map((ep) => {
+            const season = activeSeason ?? -1;
+            const stored = findEpisodeFile(season, ep.episode_number);
+            const fraction = progressForEpisode(season, ep.episode_number);
+            const status = episodeState(stored, skippedForEpisode(season, ep.episode_number) ? undefined : fraction);
+            const progress = stored && watched.get(stored.id);
+            const airs = airingLabel(ep.air_date);
+            return {
+                ep,
+                stored,
+                fraction,
+                status,
+                progress,
+                airs,
+                number: displayEpisodeFor(season, ep.episode_number),
+                download: downloadForEpisode(season, ep.episode_number),
+                tone: episodeTone(status, progress?.completed === true, !!airs)
+            };
+        })
+    );
     const orphanEps = $derived.by(() => {
         if (activeSeason === null || !media?.episodes) return [];
         const shown = new Set<string>();
@@ -966,30 +991,22 @@
                     {/if}
 
                     {#key activeSeason}
+                        <SeasonSummary tones={rows.map((row) => row.tone)} />
                         <div class="pw-episodes">
-                            {#each episodes as ep, i (ep.episode_number)}
-                                {@const season = activeSeason ?? -1}
-                                {@const stored = findEpisodeFile(season, ep.episode_number)}
-                                {@const number = displayEpisodeFor(season, ep.episode_number)}
-                                {@const fraction = progressForEpisode(season, ep.episode_number)}
-                                {@const download = downloadForEpisode(season, ep.episode_number)}
-                                {@const status = episodeState(
-                                    stored,
-                                    skippedForEpisode(season, ep.episode_number) ? undefined : fraction
-                                )}
+                            {#each rows as { ep, stored, fraction, status, progress, airs, number, download }, i (ep.episode_number)}
                                 <EpisodeRow
                                     {number}
-                                    title={ep.name || t('media.episode_n', { n: number })}
+                                    title={episodeName(number, ep.name)}
                                     overview={ep.overview}
                                     still={ep.still_url}
                                     duration={stored?.duration ?? (ep.runtime ? ep.runtime * 60 : null)}
                                     href={status === 'ready' && media && stored ? watchHref(media.id, stored.id) : null}
                                     {status}
-                                    progress={stored && watched.get(stored.id)}
+                                    {progress}
                                     next={!!stored && stored.id === resume?.episode.id}
                                     downloadPercent={Math.round((fraction ?? 0) * 100)}
                                     downloadStats={transferStats(download)}
-                                    airs={airingLabel(ep.air_date)}
+                                    {airs}
                                     {canManage}
                                     onWatched={() => stored && toggleWatched(stored.id, stored.duration)}
                                     onRemove={() => stored && removeEpisodeFile(stored.id)}

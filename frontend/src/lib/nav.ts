@@ -67,6 +67,30 @@ export function homeHref(category: Category, tab?: string, kind?: CollectionKind
     return params.size > 0 ? `/?${params}` : '/';
 }
 
+/** Orders of the Discover list, also accepted by the server. The first one is used when the address names none. */
+export const SORTS = ['popular', 'top', 'new'] as const;
+export type DiscoverSort = (typeof SORTS)[number];
+
+export function currentSort(url: WithQuery): DiscoverSort {
+    const wanted = url.searchParams.get('sort');
+    return SORTS.find((sort) => sort === wanted) ?? SORTS[0];
+}
+
+/** TMDB number of the genre picked on the Discover page. */
+export function currentGenre(url: WithQuery): number | null {
+    return Number(url.searchParams.get('genre')) || null;
+}
+
+type DiscoverView = { kind?: CollectionKind | null; genre?: number | null; sort?: DiscoverSort };
+
+export function discoverHref({ kind, genre, sort = SORTS[0] }: DiscoverView): string {
+    const params = new URLSearchParams({ tab: 'discover' });
+    if (kind) params.set('kind', kind);
+    if (genre) params.set('genre', String(genre));
+    if (sort !== SORTS[0]) params.set('sort', sort);
+    return `/?${params}`;
+}
+
 /** Pages of one title, with the category each belongs to. */
 const TITLE_PAGES: [path: string, category: Category][] = [
     ['/movie/', 'video'],

@@ -124,7 +124,11 @@
     const showChat = $derived(panel === 'chat');
     let levels = $state<{ i: number; label: string; meta: string }[]>([]);
     let activeLevel = $state(-1);
+    const VOLUME_NOTE_MS = 900;
     let showVolume = $state(false);
+    /** Level shown over the picture after a key press, when the slider is closed. */
+    let volumeNote = $state(false);
+    let volumeNoteTimer: ReturnType<typeof setTimeout> | undefined;
     let selectedSubIndex = $state(-1);
     let audioTracks = $state<{ id: string; label: string; language: string; codec?: string }[]>([]);
     let selectedAudioIndex = $state(0);
@@ -1183,6 +1187,12 @@
         localStorage.setItem('player-muted', String(muted));
     }
 
+    function noteVolume() {
+        volumeNote = !showVolume;
+        clearTimeout(volumeNoteTimer);
+        volumeNoteTimer = setTimeout(() => (volumeNote = false), VOLUME_NOTE_MS);
+    }
+
     function onVolumeClick(e: MouseEvent) {
         if (!volumeBarEl) return;
         const rect = volumeBarEl.getBoundingClientRect();
@@ -1197,13 +1207,12 @@
     }
 
     function onVolumeDragMove(e: MouseEvent) {
-        if (!volumeBarEl || !volumeDragging) return;
-        const rect = volumeBarEl.getBoundingClientRect();
-        setVolume(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)));
+        if (volumeDragging) onVolumeClick(e);
     }
 
     function onVolumeDragEnd() {
         volumeDragging = false;
+        showVolume = !!volumeBarEl?.closest('.volume')?.matches(':hover');
         window.removeEventListener('mousemove', onVolumeDragMove);
         window.removeEventListener('mouseup', onVolumeDragEnd);
     }
@@ -1956,10 +1965,12 @@
             case 'ArrowUp':
                 e.preventDefault();
                 setVolume(volume + 0.1);
+                noteVolume();
                 break;
             case 'ArrowDown':
                 e.preventDefault();
                 setVolume(volume - 0.1);
+                noteVolume();
                 break;
             case 'f':
                 e.preventDefault();
@@ -1968,6 +1979,7 @@
             case 'm':
                 e.preventDefault();
                 toggleMute();
+                noteVolume();
                 break;
             case ',':
                 e.preventDefault();
@@ -2304,6 +2316,7 @@
         return { icon, label: t(label), panel: name, run: () => togglePanel(name), ...extra };
     }
 
+    const volumePercent = $derived(muted ? 0 : Math.round(volume * 100));
     const volumeIcon = $derived<IconName>(
         muted || volume === 0 ? 'volume-off' : volume < 0.5 ? 'volume-low' : 'volume-high'
     );
@@ -2419,6 +2432,9 @@
     {#if skipFlash}<p class="skipped at-{skipFlashSide}">{skipFlash}</p>{/if}
     {#if holdSpeedActive}
         <p class="note"><Icon name="skip-fast" class="w-4 h-4" />{fmtSpeed(HOLD_SPEED)}</p>
+    {/if}
+    {#if volumeNote}
+        <p class="note"><Icon name={volumeIcon} class="w-4 h-4" />{volumePercent}%</p>
     {/if}
     {#if showPlayFlash}
         <span class="flash" aria-hidden="true"><Icon name={showPlayFlash} class="w-10 h-10" /></span>
@@ -2557,13 +2573,12 @@
                         <Icon name={volumeIcon} class="w-6 h-6" />
                     </button>
                     <div
-                        bind:this={volumeBarEl}
                         class="level"
                         role="slider"
                         aria-label={t('player.volume')}
                         aria-valuemin="0"
                         aria-valuemax="100"
-                        aria-valuenow={muted ? 0 : Math.round(volume * 100)}
+                        aria-valuenow={volumePercent}
                         tabindex="0"
                         onfocus={() => (showVolume = true)}
                         onblur={() => (showVolume = false)}
@@ -2571,7 +2586,10 @@
                         onclick={onVolumeClick}
                         onkeydown={onVolumeKeydown}
                     >
-                        <div class="track"><i class="played" style:width="{muted ? 0 : volume * 100}%"></i></div>
+                        <div bind:this={volumeBarEl} class="track">
+                            <i class="played" style:width="{volumePercent}%"></i>
+                        </div>
+                        <span class="percent" aria-hidden="true">{volumePercent}%</span>
                     </div>
                 </div>
                 {#if live}
@@ -2947,7 +2965,7 @@
         color: var(--pw-accent);
     }
     .ctl[aria-expanded='true'] {
-        background: color-mix(in oklab, var(--pw-accent) 20%, transparent);
+        background: var(--pw-active);
     }
     .ctl i {
         position: absolute;
@@ -2977,9 +2995,17 @@
             padding var(--pw-medium);
     }
     .open .level {
-        width: 108px;
+        width: 156px;
         padding: 0 10px 0 6px;
         opacity: 1;
+    }
+    .percent {
+        flex: none;
+        width: 48px;
+        font-size: 13.5px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        text-align: right;
     }
     .time {
         padding: 0 10px;

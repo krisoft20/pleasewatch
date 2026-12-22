@@ -380,6 +380,22 @@ impl Qbit {
         Ok(())
     }
 
+    /// Puts the torrents at the start of the queue, the first one on top.
+    ///
+    /// `topPrio` keeps the old order of the torrents given in one request, so each
+    /// torrent gets a request of its own, from the last to the first.
+    pub async fn queue_first(&self, hashes: &[String]) -> reqwest::Result<()> {
+        for hash in hashes.iter().rev() {
+            self.authed(|c| {
+                c.post(format!("{}/api/v2/torrents/topPrio", self.base))
+                    .form(&[("hashes", hash.as_str())])
+            })
+            .await?
+            .error_for_status()?;
+        }
+        Ok(())
+    }
+
     pub async fn set_upload_limit(&self, hash: &str, bytes_per_sec: i64) -> reqwest::Result<()> {
         let limit = bytes_per_sec.to_string();
         self.authed(|c| {

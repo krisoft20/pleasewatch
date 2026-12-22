@@ -46,8 +46,10 @@
         name: IconName;
         class?: string;
         strokeWidth?: number;
+        /** Filled drawing, for the icons of menus and bars. */
+        solid?: boolean;
     };
-    let { name, class: klass = 'w-5 h-5', strokeWidth = 1.5 }: Props = $props();
+    let { name, class: klass = 'w-5 h-5', strokeWidth = 1.5, solid = false }: Props = $props();
 
     const FILL: Partial<Record<IconName, string>> = {
         check: 'M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z',
@@ -93,15 +95,16 @@
         'screen-text': 'M5 5h14a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2zM8 10h8M8 14h5',
         'chevrons-vertical': 'M8 9.5l4-4 4 4M8 14.5l4 4 4-4'
     };
-    const drawn = $derived(name in PHOSPHOR ? PHOSPHOR[name as PhosphorName] : null);
+    const drawn = $derived<readonly string[] | null>(name in PHOSPHOR ? PHOSPHOR[name as PhosphorName] : null);
+    const filled = $derived(solid ? drawn?.[2] : undefined);
     const fill = $derived(FILL[name]);
     const stroke = $derived(STROKE[name]);
 </script>
 
 {#if drawn}
     <svg class={klass} fill="currentColor" viewBox="0 0 {PHOSPHOR_BOX} {PHOSPHOR_BOX}" aria-hidden="true">
-        {#if drawn[0]}<path class="pw-ico-soft" d={drawn[0]} />{/if}
-        <path d={drawn[1]} />
+        {#if drawn[0] && !filled}<path class="pw-ico-soft" d={drawn[0]} />{/if}
+        <path d={filled ?? drawn[1]} />
     </svg>
 {:else if name === 'subs'}
     <svg

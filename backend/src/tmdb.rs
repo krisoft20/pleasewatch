@@ -13,6 +13,16 @@ const TMDB_BACKDROP_SIZE: &str = "https://image.tmdb.org/t/p/w1280";
 const TMDB_STILL_SIZE: &str = "https://image.tmdb.org/t/p/w780";
 const TMDB_PROFILE_SIZE: &str = "https://image.tmdb.org/t/p/w185";
 const CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Votes a title needs in the "top rated" order, so a single 10 does not win.
+const TOP_MIN_VOTES: u32 = 300;
+/// Votes a title needs in the "newest" order. Leaves out entries nobody has seen.
+const NEW_MIN_VOTES: u32 = 10;
+/// Anime is animation made in Japan.
+const ANIMATION_GENRE: i64 = 16;
+const ANIME_COUNTRY: &str = "JP";
+pub const DEFAULT_LANG: &str = "en-US";
+/// Names TMDB fills in for episodes without a translated title: "Odcinek 7".
+const EPISODE_WORDS: [&str; 3] = ["Episode", "Odcinek", "Folge"];
 
 type Cache<K, V> = OnceLock<Mutex<HashMap<K, (V, Instant)>>>;
 
@@ -23,7 +33,8 @@ static SEASON_CACHE: Cache<(i64, i32, String), Option<Vec<TmdbEpisode>>> = OnceL
 static PERSON_CACHE: Cache<(i64, String), Option<TmdbPersonDetail>> = OnceLock::new();
 static DISCOVER_CACHE: Cache<(String, String), Vec<TmdbSearchItem>> = OnceLock::new();
 static GENRE_CACHE: Cache<(String, String), Vec<TmdbGenre>> = OnceLock::new();
-static BROWSE_CACHE: Cache<(String, String, i32, String), Vec<TmdbSearchItem>> = OnceLock::new();
+static BROWSE_CACHE: Cache<(String, BrowseFilter, i32, String), Vec<TmdbSearchItem>> =
+    OnceLock::new();
 static SIMILAR_CACHE: Cache<(String, i64, String), Vec<TmdbSearchItem>> = OnceLock::new();
 static COLLECTION_CACHE: Cache<(i64, String), Option<TmdbCollection>> = OnceLock::new();
 
@@ -148,7 +159,46 @@ pub async fn videos(
     Ok(out)
 }
 
+/// Episodes of a season. Titles without a translation come from the default language.
 pub async fn season(
+    api_key: &str,
+    tmdb_id: i64,
+    season: i32,
+    lang: &str,
+) -> reqwest::Result<Option<Vec<TmdbEpisode>>> {
+    let Some(mut episodes) = season_in(api_key, tmdb_id, season, lang).await? else {
+        return Ok(None);
+    };
+    if lang != DEFAULT_LANG && episodes.iter().any(|e| !has_own_name(e)) {
+        // The list is still useful without these titles, so a failed request is not an error
+        if let Ok(Some(originals)) = season_in(api_key, tmdb_id, season, DEFAULT_LANG).await {
+            fill_names(&mut episodes, &originals);
+        }
+    }
+    Ok(Some(episodes))
+}
+
+/// False for an empty name and for a word with the episode number: "Odcinek 7".
+pub fn has_own_name(e: &TmdbEpisode) -> bool {
+    let name = e.name.trim();
+    let numbered = name.split_once(' ').is_some_and(|(word, number)| {
+        EPISODE_WORDS.contains(&word) && number.parse() == Ok(e.episode_number)
+    });
+    !name.is_empty() && !numbered
+}
+
+fn fill_names(episodes: &mut [TmdbEpisode], originals: &[TmdbEpisode]) {
+    for e in episodes.iter_mut().filter(|e| !has_own_name(e)) {
+        let original = originals
+            .iter()
+            .find(|o| o.episode_number == e.episode_number && has_own_name(o));
+        if let Some(o) = original {
+            e.name.clone_from(&o.name);
+        }
+    }
+}
+
+async fn season_in(
     api_key: &str,
     tmdb_id: i64,
     season: i32,
@@ -240,10 +290,69 @@ pub async fn genres(api_key: &str, kind: &str, lang: &str) -> reqwest::Result<Ve
     Ok(resp.genres)
 }
 
+/// Order of the titles on the Discover page.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowseSort {
+    #[default]
+    Popular,
+    Top,
+    New,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BrowseFilter {
+    pub genres: Vec<i64>,
+    pub sort: BrowseSort,
+    /// Japanese animation only.
+    pub anime: bool,
+}
+
+/// TMDB parameters for a filter. `today` hides titles that are not out yet.
+fn browse_params(
+    kind: &str,
+    filter: &BrowseFilter,
+    today: chrono::NaiveDate,
+) -> Vec<(String, String)> {
+    let date_field = if kind == "movie" {
+        "primary_release_date"
+    } else {
+        "first_air_date"
+    };
+    let mut params: Vec<(String, String)> = vec![];
+    let mut add = |name: &str, value: String| params.push((name.to_string(), value));
+
+    match filter.sort {
+        BrowseSort::Popular => add("sort_by", "popularity.desc".into()),
+        BrowseSort::Top => {
+            add("sort_by", "vote_average.desc".into());
+            add("vote_count.gte", TOP_MIN_VOTES.to_string());
+        }
+        BrowseSort::New => {
+            add("sort_by", format!("{date_field}.desc"));
+            add(&format!("{date_field}.lte"), today.to_string());
+            add("vote_count.gte", NEW_MIN_VOTES.to_string());
+        }
+    }
+
+    let mut genres = filter.genres.clone();
+    if filter.anime {
+        add("with_origin_country", ANIME_COUNTRY.into());
+        if !genres.contains(&ANIMATION_GENRE) {
+            genres.push(ANIMATION_GENRE);
+        }
+    }
+    if !genres.is_empty() {
+        let list = genres.iter().map(i64::to_string).collect::<Vec<_>>();
+        add("with_genres", list.join(","));
+    }
+    params
+}
+
 pub async fn browse(
     api_key: &str,
     kind: &str,
-    genre_ids: &[i64],
+    filter: BrowseFilter,
     page: i32,
     lang: &str,
 ) -> reqwest::Result<Vec<TmdbSearchItem>> {
@@ -251,26 +360,17 @@ pub async fn browse(
         return Ok(vec![]);
     }
     let page = page.clamp(1, 500);
-    let genres = genre_ids
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let key = (kind.to_string(), genres.clone(), page, lang.to_string());
+    let mut query = browse_params(kind, &filter, chrono::Utc::now().date_naive());
+    let key = (kind.to_string(), filter, page, lang.to_string());
     if let Some(hit) = cache_get(&BROWSE_CACHE, &key) {
         return Ok(hit);
     }
-
-    let mut query = vec![
+    query.extend([
         ("api_key".to_string(), api_key.to_string()),
         ("language".to_string(), lang.to_string()),
         ("include_adult".to_string(), "false".to_string()),
-        ("sort_by".to_string(), "popularity.desc".to_string()),
         ("page".to_string(), page.to_string()),
-    ];
-    if !genres.is_empty() {
-        query.push(("with_genres".to_string(), genres));
-    }
+    ]);
 
     let resp = client()
         .get(format!("{TMDB_BASE}/discover/{kind}"))
@@ -792,8 +892,11 @@ fn map_tv(t: TvDetail) -> TmdbDetail {
         .external_ids
         .and_then(|e| e.imdb_id)
         .filter(|s| !s.is_empty());
-    let is_anime = t.origin_country.iter().any(|country| country == "JP")
-        && t.genres.iter().any(|genre| genre.id == 16);
+    let is_anime = t
+        .origin_country
+        .iter()
+        .any(|country| country == ANIME_COUNTRY)
+        && t.genres.iter().any(|genre| genre.id == ANIMATION_GENRE);
 
     TmdbDetail {
         tmdb_id: t.id,
@@ -852,4 +955,89 @@ fn map_video(v: VideoItem) -> Option<TmdbVideo> {
         name: v.name,
         kind: v.kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn episode(episode_number: i32, name: &str) -> TmdbEpisode {
+        TmdbEpisode {
+            episode_number,
+            season_number: 1,
+            name: name.into(),
+            overview: None,
+            air_date: None,
+            still_url: None,
+            runtime: None,
+            vote_average: None,
+        }
+    }
+
+    #[test]
+    fn numbered_names_are_not_titles() {
+        assert!(!has_own_name(&episode(7, "Odcinek 7")));
+        assert!(!has_own_name(&episode(7, "Episode 7")));
+        assert!(!has_own_name(&episode(7, " ")));
+        assert!(has_own_name(&episode(7, "Episode 8")));
+        assert!(has_own_name(&episode(7, "Chapter 7")));
+        assert!(has_own_name(&episode(7, "Pilot")));
+    }
+
+    #[test]
+    fn missing_titles_come_from_the_originals() {
+        let mut list = [
+            episode(1, "Pilot PL"),
+            episode(2, "Odcinek 2"),
+            episode(3, ""),
+        ];
+        fill_names(
+            &mut list,
+            &[
+                episode(1, "Pilot"),
+                episode(2, "Two"),
+                episode(3, "Episode 3"),
+            ],
+        );
+        let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Pilot PL", "Two", ""]);
+    }
+
+    fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        let found = params.iter().find(|(key, _)| key == name);
+        found.map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn anime_adds_country_and_animation_once() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut filter = BrowseFilter {
+            genres: vec![18],
+            anime: true,
+            ..Default::default()
+        };
+        let params = browse_params("tv", &filter, day);
+        assert_eq!(param(&params, "with_origin_country"), Some("JP"));
+        assert_eq!(param(&params, "with_genres"), Some("18,16"));
+        filter.genres = vec![16];
+        let params = browse_params("tv", &filter, day);
+        assert_eq!(param(&params, "with_genres"), Some("16"));
+    }
+
+    #[test]
+    fn newest_uses_the_date_field_of_the_kind() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let filter = BrowseFilter {
+            sort: BrowseSort::New,
+            ..Default::default()
+        };
+        let movie = browse_params("movie", &filter, day);
+        assert_eq!(param(&movie, "sort_by"), Some("primary_release_date.desc"));
+        assert_eq!(
+            param(&movie, "primary_release_date.lte"),
+            Some("2026-01-02")
+        );
+        let tv = browse_params("tv", &filter, day);
+        assert_eq!(param(&tv, "first_air_date.lte"), Some("2026-01-02"));
+    }
 }

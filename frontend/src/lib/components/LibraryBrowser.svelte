@@ -312,7 +312,7 @@
     .grid .current :global(.cover)::after {
         position: absolute;
         border-radius: inherit;
-        box-shadow: inset 0 0 0 3px var(--pw-accent);
+        box-shadow: var(--pw-picked);
         content: '';
         inset: 0;
     }

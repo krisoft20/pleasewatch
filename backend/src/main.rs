@@ -34,6 +34,7 @@ mod party;
 mod prowlarr;
 mod prowlarr_proxy;
 mod qbit;
+mod queue;
 mod rate_limit;
 mod search;
 mod shares;
@@ -236,6 +237,7 @@ async fn main() {
         subs_busy: Mutex::new(std::collections::HashSet::new()),
     });
 
+    downloads::load_order(&state).await;
     downloads::spawn_poller(state.clone());
     qbit::spawn_auto_setup(state.clone());
     qbit::spawn_dht_watchdog(state.clone());

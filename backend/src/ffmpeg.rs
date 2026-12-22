@@ -65,14 +65,19 @@ pub fn unregister_job(id: &str) {
     }
 }
 
+/// Jobs that run at the same time.
+pub fn slot_count() -> u32 {
+    std::env::var("FFMPEG_SLOTS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(2)
+        .max(1)
+}
+
 fn ffmpeg_slots() {
     FFMPEG_INIT.call_once(|| {
         let cpus = available_parallelism().map(|n| n.get()).unwrap_or(2);
-        let configured = std::env::var("FFMPEG_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(2);
-        let slots = configured.max(1);
+        let slots = slot_count();
         *FFMPEG_FREE.lock().unwrap_or_else(|e| e.into_inner()) = slots;
         crate::pi!("[ffmpeg] throttle: {slots} slots ({cpus} cpus, 2 reserved for streaming)");
     });

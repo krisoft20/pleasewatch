@@ -14,6 +14,7 @@
         NO_QUALITY,
         nextReleases,
         qualityOf,
+        qualityTone,
         RELEASE_LANGS,
         releaseKey,
         type NextRelease,
@@ -255,9 +256,11 @@
     const nextCount = $derived(next.filter((item) => item.on).length);
 </script>
 
-{#snippet chip(label: string, on: boolean, onclick: () => void, count?: number)}
+{#snippet chip(label: string, on: boolean, onclick: () => void, count?: number, tone?: string)}
     <button class="pw-chip" class:is-active={on} aria-pressed={on} {onclick}>
-        {label}{#if count !== undefined}<span class="pw-chip-n">{count}</span>{/if}
+        {#if tone}<i class="dot" style:background={tone}></i>{/if}{label}{#if count !== undefined}<span
+                class="pw-chip-n">{count}</span
+            >{/if}
     </button>
 {/snippet}
 
@@ -314,7 +317,8 @@
                                 name === NO_QUALITY ? t('torrents.quality.other') : name,
                                 picked.quality.includes(name),
                                 () => flip('quality', name),
-                                count
+                                count,
+                                qualityTone(name)
                             )}
                         {/each}
                     </div>
@@ -377,6 +381,11 @@
 {/if}
 
 <style>
+    .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+    }
     /* The dialog keeps one height while the results change */
     .find {
         display: flex;

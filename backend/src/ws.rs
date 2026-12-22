@@ -106,6 +106,8 @@ struct DownloadUpdate {
     peers: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dlspeed: Option<i64>,
+    /// Place in the shared order, counted from 1.
+    queue: usize,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -207,7 +209,7 @@ async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
     let qbit = state.qbit.lock().await.clone();
     let mut out = Vec::new();
 
-    for d in downloads {
+    for (at, d) in crate::queue::sorted(downloads).into_iter().enumerate() {
         let mut progress = if d.status == "complete" { 1.0 } else { 0.0 };
         let mut state_str: Option<String> = None;
         let mut episodes: Vec<EpisodeFileProgress> = Vec::new();
@@ -266,6 +268,7 @@ async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
             seeds,
             peers,
             dlspeed,
+            queue: at + 1,
         });
     }
 

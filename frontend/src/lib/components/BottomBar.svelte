@@ -91,11 +91,11 @@
 
 <nav class="pw-bb">
     <button class="pw-bb-item" class:is-on={sheet === 'cat'} onclick={() => toggle('cat')}>
-        <Icon name="grid" class="w-5 h-5" />
+        <Icon name="grid" class="w-[22px] h-[22px]" solid />
         <span>{t(`cat.${category.current}`)}</span>
     </button>
     <button class="pw-bb-item" class:is-on={sheet === 'search'} onclick={() => toggle('search')}>
-        <Icon name="search" class="w-5 h-5" />
+        <Icon name="search" class="w-[22px] h-[22px]" solid />
         <span>{t('nav.search')}</span>
     </button>
     <button
@@ -105,7 +105,7 @@
         onclick={() => toggle('inbox')}
     >
         <span class="pw-bb-bell">
-            <Icon name="bell" class="w-5 h-5" />
+            <Icon name="bell" class="w-[22px] h-[22px]" solid />
             {#if inbox.unread > 0}
                 <span class="pw-avatar-dot">{inbox.unread > 9 ? '9+' : inbox.unread}</span>
             {/if}
@@ -123,7 +123,7 @@
         <div class="pw-bb-sheet" use:clickOutside={close}>
             {#each CATEGORIES as c (c)}
                 <button class="pw-bb-row" class:is-active={c === category.current} onclick={() => pickCategory(c)}>
-                    <Icon name={CATEGORY_ICON[c]} class="w-5 h-5" />
+                    <Icon name={CATEGORY_ICON[c]} class="w-[22px] h-[22px]" solid />
                     <span class="pw-bb-row-name">{t(`cat.${c}`)}</span>
                     {#if c === category.current}
                         <Icon name="check-alt" class="w-4 h-4" strokeWidth={2.2} />
@@ -318,7 +318,7 @@
         font-weight: 500;
     }
     .pw-bb-item.is-on {
-        color: #fff;
+        color: var(--pw-active-fg);
     }
     .pw-bb-bell {
         position: relative;
@@ -378,15 +378,15 @@
         font-size: 15px;
     }
     .pw-bb-row.is-active {
-        color: #ececef;
-        background: rgba(255, 255, 255, 0.06);
+        color: #fff;
+        background: var(--pw-active);
     }
     .pw-bb-row-name {
         flex: 1;
         text-align: left;
     }
     .pw-bb-row.is-active :global(svg) {
-        color: var(--pw-accent);
+        color: var(--pw-active-fg);
     }
     .pw-bb-find {
         position: fixed;

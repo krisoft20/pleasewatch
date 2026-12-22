@@ -1,4 +1,5 @@
 import { untrack } from 'svelte';
+import { api } from '#lib/api.ts';
 
 export type DownloadEpisode = { season: number; episode: number; progress: number; wanted: boolean; name: string };
 
@@ -15,6 +16,8 @@ export type DownloadUpdate = {
     seeds?: number;
     peers?: number;
     dlspeed?: number;
+    /** Place in the shared order, counted from 1. Missing until the server has sent it. */
+    queue?: number;
 };
 
 export type DownloadPhase = 'queued' | 'searching' | 'downloading' | 'processing';
@@ -35,6 +38,10 @@ const RECONNECT_MS = 2000;
 const RUNNING = new Set(['queued', 'downloading', 'processing']);
 /** qBittorrent states of a torrent with nobody to download from. */
 const NO_SOURCE = new Set(['stalledDL', 'metaDL', 'forcedMetaDL']);
+/** qBittorrent state of a torrent that waits for its turn. */
+const WAITING = 'queuedDL';
+/** Time after a reorder in which older positions from the server are ignored. */
+const ORDER_HOLD_MS = 4000;
 
 export function isRunning(status: string): boolean {
     return RUNNING.has(status);
@@ -44,7 +51,20 @@ export function phaseOf(parts: DownloadUpdate[]): DownloadPhase {
     if (parts.every((part) => part.progress >= 1 || part.status === 'processing')) return 'processing';
     if (parts.some((part) => (part.dlspeed ?? 0) > 0)) return 'downloading';
     if (parts.some((part) => part.state && NO_SOURCE.has(part.state))) return 'searching';
-    return parts.every((part) => part.status === 'queued') ? 'queued' : 'downloading';
+    return parts.every((part) => part.status === 'queued' || part.state === WAITING) ? 'queued' : 'downloading';
+}
+
+const placeOf = (part: DownloadUpdate) => part.queue ?? Number.MAX_SAFE_INTEGER;
+
+/** Titles in the order they are downloaded. `wanted` lists the ids of titles moved a moment ago. */
+function inOrder(titles: Map<string, TitleDownload>, wanted: string[] | null): Map<string, TitleDownload> {
+    const place = (title: TitleDownload) => {
+        const at = wanted?.indexOf(title.mediaId) ?? -1;
+        return at >= 0 ? at : (wanted?.length ?? 0) + Math.min(...title.parts.map(placeOf));
+    };
+    const keyed = [...titles].map(([id, title]) => ({ id, title, at: place(title) }));
+    keyed.sort((a, b) => a.at - b.at);
+    return new Map(keyed.map(({ id, title }) => [id, title]));
 }
 
 function group(updates: Iterable<DownloadUpdate>): Map<string, TitleDownload> {
@@ -67,13 +87,15 @@ function group(updates: Iterable<DownloadUpdate>): Map<string, TitleDownload> {
 /** Running downloads. One connection to the server is shared by every page that shows them. */
 class Downloads {
     #running = $state.raw<Map<string, DownloadUpdate>>(new Map());
-    byTitle = $derived(group(this.#running.values()));
+    #wanted = $state.raw<string[] | null>(null);
+    byTitle = $derived(inOrder(group(this.#running.values()), this.#wanted));
     /** Grows by one each time a download ends, so lists know when to load again. */
     ended = $state(0);
 
     #listeners = new Set<Listener>();
     #socket: WebSocket | null = null;
     #retry: ReturnType<typeof setTimeout> | undefined;
+    #hold: ReturnType<typeof setTimeout> | undefined;
 
     get list(): DownloadUpdate[] {
         return [...this.#running.values()];
@@ -92,6 +114,22 @@ class Downloads {
     forget(downloadId: string) {
         const next = new Map(this.#running);
         if (next.delete(downloadId)) this.#running = next;
+    }
+
+    /** Changes the order for everyone. The new order is shown at once and taken back after an error. */
+    async reorder(mediaIds: string[]) {
+        clearTimeout(this.#hold);
+        this.#wanted = mediaIds;
+        const byPlace = (a: DownloadUpdate, b: DownloadUpdate) => placeOf(a) - placeOf(b);
+        const parts = mediaIds.flatMap((id) => [...(this.byTitle.get(id)?.parts ?? [])].sort(byPlace));
+        try {
+            await api.orderDownloads(parts.map((part) => part.download_id));
+        } catch (e) {
+            if (this.#wanted === mediaIds) this.#wanted = null;
+            throw e;
+        }
+        if (this.#wanted !== mediaIds) return;
+        this.#hold = setTimeout(() => (this.#wanted = null), ORDER_HOLD_MS);
     }
 
     #connect() {

@@ -157,8 +157,8 @@ async fn handle_add(
     }
 
     let detail = match body.media_type.as_str() {
-        "movie" => tmdb::movie(&key, body.tmdb_id, "en-US").await,
-        _ => tmdb::tv(&key, body.tmdb_id, "en-US").await,
+        "movie" => tmdb::movie(&key, body.tmdb_id, tmdb::DEFAULT_LANG).await,
+        _ => tmdb::tv(&key, body.tmdb_id, tmdb::DEFAULT_LANG).await,
     };
 
     let detail = match detail {
