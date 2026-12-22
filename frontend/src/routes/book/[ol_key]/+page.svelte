@@ -2,7 +2,7 @@
     import { onDestroy, onMount } from 'svelte';
     import { goto, afterNavigate } from '$app/navigation';
     import { page } from '$app/state';
-    import { api, type BookDetail, type BookHit, type BookSource, type User } from '#lib/api.ts';
+    import { api, unmergedEdits, type BookDetail, type BookHit, type BookSource, type User } from '#lib/api.ts';
     import { bookCoverNeedsRefresh, bookCoverSrc, retryBookCover, validateBookCover } from '#lib/bookCover.ts';
     import { t, plural } from '#lib/i18n.svelte.ts';
     import { clickOutside } from '#lib/dismiss.ts';
@@ -218,14 +218,27 @@
         if (fetching) return;
         fetching = s.md5;
         try {
-            await api.bookFetch(olKey, s.md5, s.ext);
+            await withUnmergedCheck((force) => api.bookFetch(olKey, s.md5, s.ext, force));
             await loadDetail();
             sourcesOpen = false;
         } catch (e) {
+            if ((e as Error).message === 'cancelled') return;
             console.error('[book] fetch failed', e);
             sourcesErr = `${t('books.fetch.fail')}: ${(e as Error).message}`;
         } finally {
             fetching = null;
+        }
+    }
+
+    // Replacing the file while edits are not merged into the master copy needs a yes first.
+    async function withUnmergedCheck<T>(run: (force: boolean) => Promise<T>): Promise<T> {
+        try {
+            return await run(false);
+        } catch (e) {
+            const n = unmergedEdits(e);
+            if (!n) throw e;
+            if (!confirm(t('edit.unmerged_confirm', { n }))) throw new Error('cancelled');
+            return await run(true);
         }
     }
 
@@ -235,11 +248,11 @@
         if (!file) return;
         uploadBusy = true;
         try {
-            await api.bookUpload(olKey, file);
+            await withUnmergedCheck((force) => api.bookUpload(olKey, file, force));
             await loadDetail();
             sourcesOpen = false;
         } catch (err) {
-            console.error('[book] upload failed', err);
+            if ((err as Error).message !== 'cancelled') console.error('[book] upload failed', err);
         } finally {
             uploadBusy = false;
             target.value = '';
@@ -716,6 +729,31 @@
                                                 >
                                                 {t('books.action.download')}
                                             </button>
+                                        {/if}
+                                        {#if detail.can_edit}
+                                            <a class="pw-v1-btn-lib pw-bk-btn-edit" href={`/edit-book/${olKey}`}>
+                                                <svg
+                                                    width="13"
+                                                    height="13"
+                                                    viewBox="0 0 24 24"
+                                                    fill="none"
+                                                    stroke="currentColor"
+                                                    stroke-width="2"
+                                                    stroke-linecap="round"
+                                                    stroke-linejoin="round"
+                                                    ><path d="M12 20h9" /><path
+                                                        d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"
+                                                    /></svg
+                                                >
+                                                {t('edit.open')}
+                                                {#if detail.unmerged_edits}
+                                                    <span
+                                                        class="pw-bk-unmerged"
+                                                        title={plural('edit.hist.unmerged', detail.unmerged_edits)}
+                                                        >{detail.unmerged_edits}</span
+                                                    >
+                                                {/if}
+                                            </a>
                                         {/if}
                                         <button class="pw-v1-btn-lib" onclick={openSources}>
                                             <svg
@@ -1333,6 +1371,27 @@
 {/if}
 
 <style>
+    .pw-bk-btn-edit {
+        text-decoration: none;
+        gap: 6px;
+    }
+    .pw-bk-btn-edit:hover {
+        background: rgba(255, 255, 255, 0.16);
+        color: #fff;
+    }
+    .pw-bk-unmerged {
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: #f0b76a;
+        color: #1a1206;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 18px;
+        text-align: center;
+        font-variant-numeric: tabular-nums;
+    }
     .pw-shelf-pop {
         max-width: 320px;
     }

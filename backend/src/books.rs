@@ -644,12 +644,22 @@ async fn handle_detail(
         if book_cover_needs_refresh(book.cover_url.as_deref()) {
             spawn_cover_refresh(&state, &key);
         }
-        let file_size = match book.file_path.as_deref() {
+        let meta = match book.file_path.as_deref() {
             Some(rel) => tokio::fs::metadata(abs_path(&state.media_root, rel))
                 .await
-                .map(|m| m.len())
                 .ok(),
             None => None,
+        };
+        let file_size = meta.as_ref().map(|m| m.len());
+        let file_version = meta.as_ref().map(crate::book_edit::file_version);
+        let can_edit = book.ext.as_deref() == Some("epub")
+            && book.status == "ready"
+            && crate::book_edit::can_edit(&state, &auth, &key).await;
+        let unmerged_edits = if auth.is_admin() {
+            let db = state.db.lock().await;
+            db.count_unmerged_book_edits(&key).ok()
+        } else {
+            None
         };
         let author_keys = ensure_book_author_keys(&state, &key).await;
         return Json(serde_json::json!({
@@ -657,6 +667,9 @@ async fn handle_detail(
             "in_library": true,
             "progress": progress,
             "file_size": file_size,
+            "file_version": file_version,
+            "can_edit": can_edit,
+            "unmerged_edits": unmerged_edits,
             "shelf": shelf,
             "author_keys": author_keys,
         }))
@@ -918,9 +931,13 @@ async fn handle_torrent_add(
     Extension(auth): Extension<AuthUser>,
     State(state): State<Arc<AppState>>,
     Path(ol_key): Path<String>,
+    Query(fq): Query<ForceQuery>,
     Json(body): Json<TorrentAddBody>,
 ) -> impl IntoResponse {
     let key = normalize_key(&ol_key);
+    if let Some(resp) = crate::book_edit::unmerged_guard(&state, &key, fq.force()).await {
+        return resp;
+    }
     let is_magnet = body.magnet.starts_with("magnet:");
     let is_http = body.magnet.starts_with("http://") || body.magnet.starts_with("https://");
     if !is_magnet && !is_http {
@@ -1169,9 +1186,13 @@ async fn handle_fetch(
     Extension(auth): Extension<AuthUser>,
     State(state): State<Arc<AppState>>,
     Path(ol_key): Path<String>,
+    Query(fq): Query<ForceQuery>,
     Json(b): Json<FetchBody>,
 ) -> impl IntoResponse {
     let key = normalize_key(&ol_key);
+    if let Some(resp) = crate::book_edit::unmerged_guard(&state, &key, fq.force()).await {
+        return resp;
+    }
     let md5 = b.md5.trim();
     let ext = sanitize_ext(&b.ext);
 
@@ -1275,9 +1296,13 @@ async fn handle_upload(
     Extension(auth): Extension<AuthUser>,
     State(state): State<Arc<AppState>>,
     Path(ol_key): Path<String>,
+    Query(fq): Query<ForceQuery>,
     mut form: Multipart,
 ) -> impl IntoResponse {
     let key = normalize_key(&ol_key);
+    if let Some(resp) = crate::book_edit::unmerged_guard(&state, &key, fq.force()).await {
+        return resp;
+    }
 
     let book = match find_or_create_book(&state, &key, &auth).await {
         Ok(b) => b,
@@ -1335,6 +1360,8 @@ async fn handle_upload(
     if let Some(parent) = abs.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
+    let edit_lock = crate::book_edit::book_lock(&key);
+    let _edit_guard = edit_lock.lock().await;
     if let Err(e) = tokio::fs::write(&abs, &buf).await {
         eprintln!("[books] upload write failed: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
@@ -1468,6 +1495,17 @@ struct FileQuery {
     dl: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ForceQuery {
+    force: Option<String>,
+}
+
+impl ForceQuery {
+    fn force(&self) -> bool {
+        matches!(self.force.as_deref(), Some("1") | Some("true"))
+    }
+}
+
 async fn handle_file(
     State(state): State<Arc<AppState>>,
     Path(ol_key): Path<String>,
@@ -1509,13 +1547,7 @@ async fn handle_file(
         }
     };
     let len = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let etag = format!("\"{len:x}-{mtime:x}\"");
+    let etag = format!("\"{}\"", crate::book_edit::file_version(&meta));
 
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(header::ETAG, etag.parse().unwrap());
@@ -3196,7 +3228,7 @@ pub fn spawn_counts(state: Arc<AppState>) {
     });
 }
 
-fn epub_counts(path: &std::path::Path) -> Option<(i64, i64)> {
+pub(crate) fn epub_counts(path: &std::path::Path) -> Option<(i64, i64)> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let container = read_entry(&mut zip, "META-INF/container.xml")?;

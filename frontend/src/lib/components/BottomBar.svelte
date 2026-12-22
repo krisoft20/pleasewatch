@@ -14,7 +14,7 @@
     let user = $state<User | null>(null);
     let sheet = $state<'cat' | 'search' | 'inbox' | 'me' | null>(null);
 
-    const NO_BAR = ['/login', '/register', '/onboarding', '/watch', '/party', '/read'];
+    const NO_BAR = ['/login', '/register', '/onboarding', '/watch', '/party', '/read', '/edit-book'];
     const hidden = $derived(NO_BAR.some((p) => page.url.pathname.startsWith(p)));
 
     $effect(() => {

@@ -21,6 +21,22 @@ const SUBTITLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const SUBTITLE_FETCH_DEADLINE: Duration = Duration::from_secs(180);
 const SUBTITLE_TRANSLATE_DEADLINE: Duration = Duration::from_secs(600);
+/// Language asked of the AI translation when the request names none we know.
+const AI_TRANSLATE_FALLBACK_LANG: &str = "eng";
+
+/// pw-whisper-sync (backend/scripts) and what it hands back.
+pub const WHISPER_SYNC_BIN: &str = "pw-whisper-sync";
+pub const ALASS_BIN: &str = "alass";
+pub const FFSUBSYNC_BIN: &str = "ffsubsync";
+const WHISPER_LOG_PREFIX: &str = "[pw-whisper]";
+const WHISPER_EXIT_SYNCED: i32 = 0;
+const WHISPER_EXIT_OTHER_LANGUAGE: i32 = 4;
+const WHISPER_EXIT_ALREADY_RIGHT: i32 = 7;
+/// Folder under the media root for the saved transcripts.
+const WHISPER_CACHE_DIR: &str = "whisper";
+/// Seconds around a cue in which a spoken word still counts as on screen
+/// (the same PAD as in pw-whisper-sync).
+const ON_SCREEN_PAD: f64 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubtitleFetchError {
@@ -731,15 +747,15 @@ enum SyncTool {
 impl SyncTool {
     fn bin(&self) -> &'static str {
         match self {
-            SyncTool::Ffsubsync => "ffsubsync",
-            SyncTool::Alass => "alass",
-            SyncTool::Whisper => "pw-whisper-sync",
+            SyncTool::Ffsubsync => FFSUBSYNC_BIN,
+            SyncTool::Alass => ALASS_BIN,
+            SyncTool::Whisper => WHISPER_SYNC_BIN,
         }
     }
     fn tag(&self) -> &'static str {
         match self {
-            SyncTool::Ffsubsync => "ffsubsync",
-            SyncTool::Alass => "alass",
+            SyncTool::Ffsubsync => FFSUBSYNC_BIN,
+            SyncTool::Alass => ALASS_BIN,
             SyncTool::Whisper => "whisper",
         }
     }
@@ -797,6 +813,7 @@ async fn run_sync_tool(state: &Arc<AppState>, id: &str, tool: SyncTool) -> Respo
     };
 
     let tmp = abs_sub.with_extension(format!("sync.{}.tmp", tag));
+    let words = whisper_cache(state, &owner_id);
 
     let bin_owned = bin.to_string();
     let video_clone = video_path.clone();
@@ -810,11 +827,20 @@ async fn run_sync_tool(state: &Arc<AppState>, id: &str, tool: SyncTool) -> Respo
             .arg("-o")
             .arg(&tmp_clone)
             .output(),
-        SyncTool::Alass | SyncTool::Whisper => std::process::Command::new(&bin_owned)
+        SyncTool::Alass => std::process::Command::new(&bin_owned)
             .arg(&video_clone)
             .arg(&sub_clone)
             .arg(&tmp_clone)
             .output(),
+        SyncTool::Whisper => {
+            let mut cmd = std::process::Command::new(&bin_owned);
+            cmd.arg(&video_clone)
+                .arg(&sub_clone)
+                .arg(&tmp_clone)
+                .arg("")
+                .arg(&words);
+            crate::ffmpeg::throttled(cmd)
+        }
     })
     .await;
 
@@ -1104,7 +1130,7 @@ pub async fn auto_fetch_for_owner(
         drop(db);
         crate::pi!("[subs] auto-fetched {lang} for owner={owner_id}");
 
-        let synced = sync_fetched(state, owner_id, &dest, lang).await;
+        let synced = sync_fetched(state, owner_id, &dest, lang, true).await;
         if synced {
             crate::pi!("[subs] {lang} synced ok");
         } else {
@@ -1120,13 +1146,15 @@ async fn sync_fetched(
     owner_id: &str,
     fetched: &std::path::Path,
     lang: &str,
+    transcribe: bool,
 ) -> bool {
+    // 1. subtitles that came with the video (or were uploaded) have its timing
     if let Some(reference) = pick_reference(state, owner_id, fetched).await {
         crate::pi!("[sync] {lang} via alass against {}", reference.display());
-        if run_alass(&reference, fetched).await {
+        if alass_checked(&reference, fetched, &whisper_cache(state, owner_id)).await {
             return true;
         }
-        crate::pe!("[sync] alass failed, falling back to ffsubsync");
+        crate::pe!("[sync] alass failed, trying the audio");
     }
 
     let video = match resolve_video(state, owner_id).await {
@@ -1136,10 +1164,211 @@ async fn sync_fetched(
             return false;
         }
     };
+    let words = whisper_cache(state, owner_id);
+
+    // 2. subtitles in the spoken language: find each line in a transcript of the audio.
+    //    This follows frame rate drift and the jumps a different cut leaves at ad breaks,
+    //    which one global shift (ffsubsync) cannot.
+    //    Transcribing takes minutes, so a caller someone is waiting on passes
+    //    transcribe=false and gets the rest now, then sync_later.
+    let outcome = if transcribe || words.exists() {
+        crate::pi!("[sync] {lang} via whisper against {}", video.display());
+        run_whisper(&video, fetched, lang, &words).await
+    } else {
+        Whisper::Failed
+    };
+    match outcome {
+        Whisper::Synced | Whisper::AlreadyRight => return true,
+        Whisper::OtherLanguage => {
+            // 3. other languages: line them up with a spoken-language subtitle,
+            //    itself first matched to the transcript (cached, so this is quick)
+            if let Some(reference) =
+                spoken_reference(state, owner_id, fetched, &video, &words).await
+            {
+                crate::pi!("[sync] {lang} via alass against the synced spoken-language subtitle");
+                let ok = alass_checked(&reference, fetched, &words).await;
+                let _ = std::fs::remove_file(&reference);
+                if ok {
+                    return true;
+                }
+            }
+        }
+        Whisper::Failed => {}
+    }
+
+    // 4. alass against the audio itself, 5. one global shift
+    crate::pi!(
+        "[sync] {lang} via alass against the audio of {}",
+        video.display()
+    );
+    if alass_checked(&video, fetched, &words).await {
+        return true;
+    }
     crate::pi!("[sync] {lang} via ffsubsync against {}", video.display());
     run_ffsubsync(&video, fetched).await
 }
 
+/// After a quick sync on a request someone waits for: transcribe the audio in the
+/// background and sync the file again, unless a transcript was already there.
+fn sync_later(state: &Arc<AppState>, owner_id: &str, file: &std::path::Path, lang: &str) {
+    if whisper_cache(state, owner_id).exists() {
+        return;
+    }
+    let (state, owner_id, file, lang) = (
+        state.clone(),
+        owner_id.to_string(),
+        file.to_path_buf(),
+        lang.to_string(),
+    );
+    tokio::spawn(async move {
+        if sync_fetched(&state, &owner_id, &file, &lang, true).await {
+            crate::pi!(
+                "[sync] {lang} re-synced in the background: {}",
+                file.display()
+            );
+        }
+    });
+}
+
+/// Word timings of an owner's audio, kept so the next language (or a manual
+/// re-sync) does not transcribe the video again.
+fn whisper_cache(state: &Arc<AppState>, owner_id: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(&state.media_root).join(WHISPER_CACHE_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let safe: String = owner_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    dir.join(format!("{safe}.json"))
+}
+
+enum Whisper {
+    Synced,
+    /// matching the lines moved nothing for the better: the file was left as it was
+    AlreadyRight,
+    OtherLanguage,
+    Failed,
+}
+
+/// Exit codes of pw-whisper-sync: 0 synced, 4 the subtitles are not in the spoken
+/// language, 7 the result would put fewer spoken words on screen (nothing written).
+async fn run_whisper(
+    video: &std::path::Path,
+    target: &std::path::Path,
+    lang: &str,
+    words: &std::path::Path,
+) -> Whisper {
+    let tmp_in = target.with_extension("whisper.in.srt");
+    if !crate::ffmpeg::convert_sub(target, &tmp_in, "und") {
+        return Whisper::Failed;
+    }
+    let tmp_out = target.with_extension("whisper.out.srt");
+    let canon = match lang_code_canon(lang) {
+        "und" => lang.to_string(),
+        c => c.to_string(),
+    };
+    let (video_owned, in_owned, out_owned, words_owned) = (
+        video.to_path_buf(),
+        tmp_in.clone(),
+        tmp_out.clone(),
+        words.to_path_buf(),
+    );
+    let result = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(WHISPER_SYNC_BIN);
+        cmd.stdin(std::process::Stdio::null())
+            .arg(&video_owned)
+            .arg(&in_owned)
+            .arg(&out_owned)
+            .arg(&canon)
+            .arg(&words_owned);
+        crate::ffmpeg::throttled(cmd)
+    })
+    .await;
+    let _ = std::fs::remove_file(&tmp_in);
+
+    let outcome = match &result {
+        Ok(Ok(o)) => {
+            for line in String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .chain(String::from_utf8_lossy(&o.stderr).lines())
+            {
+                if line.starts_with(WHISPER_LOG_PREFIX) {
+                    crate::pi!("{line}");
+                }
+            }
+            match o.status.code() {
+                Some(WHISPER_EXIT_SYNCED) => Whisper::Synced,
+                Some(WHISPER_EXIT_OTHER_LANGUAGE) => Whisper::OtherLanguage,
+                Some(WHISPER_EXIT_ALREADY_RIGHT) => Whisper::AlreadyRight,
+                _ => Whisper::Failed,
+            }
+        }
+        Ok(Err(e)) => {
+            crate::pe!("[pw-whisper] spawn: {e}");
+            Whisper::Failed
+        }
+        Err(e) => {
+            crate::pe!("[pw-whisper] join: {e}");
+            Whisper::Failed
+        }
+    };
+    let outcome = match outcome {
+        Whisper::Synced if !crate::ffmpeg::convert_sub(&tmp_out, target, "und") => Whisper::Failed,
+        o => o,
+    };
+    let _ = std::fs::remove_file(&tmp_out);
+    outcome
+}
+
+/// A copy of one of the owner's subtitles in the language spoken in the video,
+/// matched to the transcript. The caller deletes it.
+async fn spoken_reference(
+    state: &Arc<AppState>,
+    owner_id: &str,
+    exclude: &std::path::Path,
+    video: &std::path::Path,
+    words: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    #[derive(Deserialize)]
+    struct Heard {
+        lang: Option<String>,
+    }
+    let spoken = std::fs::read(words)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Heard>(&b).ok())
+        .and_then(|h| h.lang)?;
+    let spoken = lang_code_canon(&spoken);
+    if spoken == "und" {
+        return None;
+    }
+    let exclude_str = exclude.to_string_lossy().into_owned();
+    let subs = {
+        let db = state.db.lock().await;
+        db.list_subtitles_for_owner(owner_id).ok()?
+    };
+    for s in subs {
+        if s.file_path == exclude_str || lang_code_canon(&s.language) != spoken {
+            continue;
+        }
+        let abs = absolutise(&state.media_root, &s.file_path);
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
+        let copy = exclude.with_extension(format!("spoken.{ext}"));
+        if std::fs::copy(&abs, &copy).is_err() {
+            continue;
+        }
+        if matches!(
+            run_whisper(video, &copy, &s.language, words).await,
+            Whisper::Synced | Whisper::AlreadyRight
+        ) {
+            return Some(copy);
+        }
+        let _ = std::fs::remove_file(&copy);
+    }
+    None
+}
+
+/// A subtitle with the video's own timing: one that came with it or was uploaded,
+/// not one fetched or translated here.
 async fn pick_reference(
     state: &Arc<AppState>,
     owner_id: &str,
@@ -1151,7 +1380,7 @@ async fn pick_reference(
         db.list_subtitles_for_owner(owner_id).ok()?
     };
     for s in subs {
-        if s.label.contains("(auto)") {
+        if is_fetched_label(&s.label) {
             continue;
         }
         if s.file_path == exclude_str {
@@ -1165,13 +1394,148 @@ async fn pick_reference(
     None
 }
 
+/// "English (auto)", "Polish (auto, OpenSubtitles)" and "Polish (AI)" were fetched
+/// or translated here, so their timing is only as good as the sync that ran on them.
+fn is_fetched_label(label: &str) -> bool {
+    label.contains("(auto") || label.contains("(AI)")
+}
+
 async fn run_alass(reference: &std::path::Path, target: &std::path::Path) -> bool {
+    run_alass_with(reference, target, true).await
+}
+
+/// alass to a subtitle reference, checked against the transcript when there is one.
+/// alass sometimes guesses a wrong frame rate ratio (25/24 on a 23.976 video) and
+/// shifts whole blocks by a minute to make up for it, so with a transcript both
+/// variants run and the one that puts more spoken words on screen is kept, never
+/// one worse than the file was.
+async fn alass_checked(
+    reference: &std::path::Path,
+    target: &std::path::Path,
+    words: &std::path::Path,
+) -> bool {
+    let Some(heard) = heard_times(words) else {
+        return run_alass(reference, target).await;
+    };
+    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
+    let before = word_coverage(target, &heard);
+    let mut best: Option<(f64, std::path::PathBuf)> = None;
+    for (guess, tag) in [(true, "fps"), (false, "nofps")] {
+        let cand = target.with_extension(format!("cand.{tag}.{ext}"));
+        if std::fs::copy(target, &cand).is_err() || !run_alass_with(reference, &cand, guess).await {
+            let _ = std::fs::remove_file(&cand);
+            continue;
+        }
+        let score = word_coverage(&cand, &heard).unwrap_or(0.0);
+        crate::pi!(
+            "[sync] alass {tag}: {:.1}% of spoken words on screen",
+            score * 100.0
+        );
+        if best.as_ref().map_or(true, |(b, _)| score > *b) {
+            if let Some((_, old)) = best.replace((score, cand)) {
+                let _ = std::fs::remove_file(old);
+            }
+        } else {
+            let _ = std::fs::remove_file(&cand);
+        }
+    }
+    let Some((score, cand)) = best else {
+        return false;
+    };
+    let keep = score >= before.unwrap_or(0.0);
+    if keep {
+        let _ = std::fs::rename(&cand, target);
+    } else {
+        crate::pe!(
+            "[sync] alass made it worse ({:.1}% -> {:.1}%), keeping the file as it was",
+            before.unwrap_or(0.0) * 100.0,
+            score * 100.0
+        );
+        let _ = std::fs::remove_file(&cand);
+    }
+    keep
+}
+
+/// Start times of the words heard in the audio, from pw-whisper-sync's cache.
+fn heard_times(words: &std::path::Path) -> Option<Vec<f64>> {
+    #[derive(Deserialize)]
+    struct Heard {
+        words: Vec<(f64, String)>,
+    }
+    let heard: Heard = serde_json::from_slice(&std::fs::read(words).ok()?).ok()?;
+    let mut t: Vec<f64> = heard.words.into_iter().map(|(t, _)| t).collect();
+    t.sort_by(|a, b| a.total_cmp(b));
+    (t.len() >= 200).then_some(t)
+}
+
+/// Share of spoken words that fall inside a cue (with 150 ms either side).
+fn word_coverage(sub: &std::path::Path, heard: &[f64]) -> Option<f64> {
+    let text = std::fs::read_to_string(sub).ok()?;
+    Some(coverage_of(&cue_times(&text), heard))
+}
+
+fn coverage_of(cues: &[(f64, f64)], heard: &[f64]) -> f64 {
+    if heard.is_empty() {
+        return 0.0;
+    }
+    let mut cues = cues.to_vec();
+    cues.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // longest cue end so far, so overlapping cues do not hide each other
+    let mut reach = Vec::with_capacity(cues.len());
+    let mut r = f64::MIN;
+    for c in &cues {
+        r = r.max(c.1);
+        reach.push(r);
+    }
+    let pad = ON_SCREEN_PAD;
+    let on = heard
+        .iter()
+        .filter(|&&t| {
+            let n = cues.partition_point(|c| c.0 - pad <= t);
+            n > 0 && reach[n - 1] + pad >= t
+        })
+        .count();
+    on as f64 / heard.len() as f64
+}
+
+/// Start and end of every cue in an SRT or WebVTT file.
+fn cue_times(text: &str) -> Vec<(f64, f64)> {
+    fn secs(s: &str) -> Option<f64> {
+        let s = s.trim().split_whitespace().next()?.replace(',', ".");
+        let mut total = 0.0;
+        for part in s.split(':') {
+            total = total * 60.0 + part.parse::<f64>().ok()?;
+        }
+        Some(total)
+    }
+    text.lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once("-->")?;
+            Some((secs(a)?, secs(b)?))
+        })
+        .collect()
+}
+
+async fn run_alass_with(
+    reference: &std::path::Path,
+    target: &std::path::Path,
+    guess_fps: bool,
+) -> bool {
     let tmp_in = target.with_extension("alass.in.srt");
     if !crate::ffmpeg::convert_sub(target, &tmp_in, "und") {
         return false;
     }
-    let ref_srt = target.with_extension("alass.ref.srt");
-    if !crate::ffmpeg::convert_sub(reference, &ref_srt, "und") {
+    // a video goes to alass as it is: it reads the audio and finds the speech
+    let is_sub = matches!(
+        reference.extension().and_then(|e| e.to_str()),
+        Some("srt" | "vtt" | "ass" | "ssa" | "sub")
+    );
+    let ref_srt = if is_sub {
+        target.with_extension("alass.ref.srt")
+    } else {
+        reference.to_path_buf()
+    };
+    if is_sub && !crate::ffmpeg::convert_sub(reference, &ref_srt, "und") {
         let _ = std::fs::remove_file(&tmp_in);
         return false;
     }
@@ -1191,17 +1555,20 @@ async fn run_alass(reference: &std::path::Path, target: &std::path::Path) -> boo
     let in_owned = tmp_in.clone();
     let out_owned = tmp_out.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("alass");
-        cmd.stdin(std::process::Stdio::null())
-            .arg(&ref_owned)
-            .arg(&in_owned)
-            .arg(&out_owned);
+        let mut cmd = std::process::Command::new(ALASS_BIN);
+        cmd.stdin(std::process::Stdio::null());
+        if !guess_fps {
+            cmd.arg("--disable-fps-guessing");
+        }
+        cmd.arg(&ref_owned).arg(&in_owned).arg(&out_owned);
         crate::ffmpeg::throttled(cmd)
     })
     .await;
 
     let _ = std::fs::remove_file(&tmp_in);
-    let _ = std::fs::remove_file(&ref_srt);
+    if is_sub {
+        let _ = std::fs::remove_file(&ref_srt);
+    }
 
     if let Ok(Ok(o)) = &result {
         let stderr = String::from_utf8_lossy(&o.stderr);
@@ -1243,7 +1610,7 @@ async fn run_ffsubsync(video: &std::path::Path, target: &std::path::Path) -> boo
     let in_owned = tmp_in.clone();
     let out_owned = tmp_out.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("ffsubsync");
+        let mut cmd = std::process::Command::new(FFSUBSYNC_BIN);
         cmd.arg(&video_owned)
             .arg("-i")
             .arg(&in_owned)
@@ -1461,38 +1828,9 @@ struct AiTranslateReq {
     target: String,
 }
 
-fn lang_full_name(code: &str) -> &'static str {
-    match code.to_lowercase().as_str() {
-        "en" | "eng" | "english" => "English",
-        "pl" | "pol" | "polish" => "Polish",
-        "de" | "ger" | "deu" | "german" => "German",
-        "es" | "spa" | "spanish" => "Spanish",
-        "fr" | "fre" | "fra" | "french" => "French",
-        "it" | "ita" | "italian" => "Italian",
-        "pt" | "por" | "portuguese" => "Portuguese",
-        "ru" | "rus" | "russian" => "Russian",
-        "ja" | "jpn" | "japanese" => "Japanese",
-        "nl" | "dut" | "nld" | "dutch" => "Dutch",
-        "sv" | "swe" | "swedish" => "Swedish",
-        _ => "English",
-    }
-}
-
+/// The stored language code for any spelling, or UNKNOWN_LANG.
 fn lang_code_canon(code: &str) -> &'static str {
-    match code.to_lowercase().as_str() {
-        "en" | "eng" | "english" => "eng",
-        "pl" | "pol" | "polish" => "pol",
-        "de" | "ger" | "deu" | "german" => "ger",
-        "es" | "spa" | "spanish" => "spa",
-        "fr" | "fre" | "fra" | "french" => "fre",
-        "it" | "ita" | "italian" => "ita",
-        "pt" | "por" | "portuguese" => "por",
-        "ru" | "rus" | "russian" => "rus",
-        "ja" | "jpn" | "japanese" => "jpn",
-        "nl" | "dut" | "nld" | "dutch" => "dut",
-        "sv" | "swe" | "swedish" => "swe",
-        _ => "und",
-    }
+    crate::lang::canon_lang_code(code).unwrap_or(crate::lang::UNKNOWN_LANG)
 }
 
 async fn ai_translate(
@@ -1514,13 +1852,16 @@ async fn ai_translate(
         }
     };
 
-    let target_full = lang_full_name(&req.target);
     let target_code = lang_code_canon(&req.target);
+    let target_full = crate::lang::lang_name(match target_code {
+        crate::lang::UNKNOWN_LANG => AI_TRANSLATE_FALLBACK_LANG,
+        known => known,
+    });
     crate::pi!("[subs] ai-translate {owner_id} -> {target_full} (tmdb_id={tmdb_id} s={season:?} e={episode:?})");
 
     let mut base: Vec<(String, String)> = vec![
         ("id".into(), tmdb_id.to_string()),
-        ("target".into(), target_full.into()),
+        ("target".into(), target_full.clone()),
         ("source".into(), "all".into()),
     ];
     if let (Some(s), Some(e)) = (season, episode) {
@@ -1652,7 +1993,7 @@ async fn ai_translate(
         return (StatusCode::INTERNAL_SERVER_ERROR, "convert failed").into_response();
     }
 
-    let label = format!("{} (AI)", lang_full_name(target_code));
+    let label = format!("{target_full} (AI)");
     let sub = crate::models::Subtitle {
         id: sub_id,
         owner_id: owner_id.clone(),
@@ -1673,12 +2014,13 @@ async fn ai_translate(
     }
     crate::pi!("[subs] ai-translated {target_code} saved for owner={owner_id}, syncing...");
 
-    let synced = sync_fetched(&state, &owner_id, &dest, target_code).await;
+    let synced = sync_fetched(&state, &owner_id, &dest, target_code, false).await;
     if synced {
         crate::pi!("[subs] ai-translated {target_code} synced ok");
     } else {
         crate::pe!("[subs] ai-translated {target_code} sync skipped/failed, keeping unsynced");
     }
+    sync_later(&state, &owner_id, &dest, target_code);
 
     (StatusCode::OK, Json(sub)).into_response()
 }
@@ -1884,7 +2226,7 @@ async fn fetch_from_url(
         return (StatusCode::UNPROCESSABLE_ENTITY, "convert failed").into_response();
     }
 
-    if !sync_fetched(&state, &body.owner_id, &dest, &language).await {
+    if !sync_fetched(&state, &body.owner_id, &dest, &language, false).await {
         crate::pe!("[subs] sync failed for {sub_id}, keeping unsynced");
     }
 
@@ -1904,7 +2246,9 @@ async fn fetch_from_url(
         let _ = std::fs::remove_file(&dest);
         return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
     }
+    drop(db);
     crate::pi!("[subs] fetched wyzie sub {} for {}", sub.id, sub.owner_id);
+    sync_later(&state, &sub.owner_id, &dest, &sub.language);
     Json(sub).into_response()
 }
 
@@ -1944,6 +2288,48 @@ mod tests {
             parse_subtitle_url("https://user:secret@example.com/sub.srt"),
             Err(SubtitleFetchError::InvalidUrl)
         ));
+    }
+
+    #[test]
+    fn cue_times_read_srt_and_vtt() {
+        let srt = "1
+00:00:01,500 --> 00:00:03,000
+Hi
+
+2
+01:02:03,250 --> 01:02:04,000
+Yo
+";
+        assert_eq!(cue_times(srt), vec![(1.5, 3.0), (3723.25, 3724.0)]);
+        let vtt = "WEBVTT
+
+00:12.680 --> 00:15.412 line:90%
+Looking
+";
+        assert_eq!(cue_times(vtt), vec![(12.68, 15.412)]);
+    }
+
+    #[test]
+    fn coverage_counts_words_inside_cues() {
+        let cues = [(10.0, 20.0), (12.0, 13.0), (30.0, 31.0)];
+        let heard = [5.0, 11.0, 19.5, 20.1, 25.0, 30.5];
+        // 11, 19.5 (inside the long cue past the short one), 20.1 (padding), 30.5
+        assert!((coverage_of(&cues, &heard) - 4.0 / 6.0).abs() < 1e-9);
+        assert_eq!(coverage_of(&cues, &[]), 0.0);
+    }
+
+    #[test]
+    fn only_subtitles_with_the_videos_timing_are_references() {
+        for fetched in [
+            "English (auto)",
+            "Polish (auto, OpenSubtitles)",
+            "Polish (AI)",
+        ] {
+            assert!(is_fetched_label(fetched), "{fetched}");
+        }
+        for own in ["English", "Polish", "English [SDH]"] {
+            assert!(!is_fetched_label(own), "{own}");
+        }
     }
 
     #[test]

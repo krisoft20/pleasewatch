@@ -642,3 +642,53 @@ pub struct TmdbEpisode {
     pub runtime: Option<i32>,
     pub vote_average: Option<f64>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BookEditor {
+    pub ol_key: String,
+    pub title: Option<String>,
+    pub user_id: String,
+    pub username: Option<String>,
+    pub granted_by: Option<String>,
+    pub granted_by_name: Option<String>,
+    pub granted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BookRevision {
+    pub id: i64,
+    pub ol_key: String,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub kind: String,
+    pub chapter_href: Option<String>,
+    pub chapter_title: Option<String>,
+    #[serde(skip)]
+    pub snapshot_path: Option<String>,
+    #[serde(skip)]
+    pub before_sha: String,
+    #[serde(skip)]
+    pub after_sha: String,
+    pub restored_to: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub merged_at: Option<String>,
+    pub merged_by: Option<String>,
+    pub changes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RevisionChange {
+    pub chapter_href: String,
+    pub chapter_title: Option<String>,
+    pub para_index: i64,
+    pub block: Option<String>,
+    pub old_text: String,
+    pub new_text: String,
+    pub old_plain: String,
+    pub new_plain: String,
+    #[serde(skip)]
+    pub old_xml: String,
+    #[serde(skip)]
+    pub new_xml: String,
+}

@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte';
-    import { api, type TorrentOption, type AdminSettings } from '#lib/api.ts';
+    import { api, unmergedEdits, type TorrentOption, type AdminSettings } from '#lib/api.ts';
+    import { t as tr } from '#lib/i18n.svelte.ts';
     import CopyCode from './CopyCode.svelte';
 
     type Props = {
@@ -303,7 +304,15 @@
         };
         try {
             if (addBook) {
-                await api.bookTorrentAdd(olKey, { magnet: t.magnet, title: t.title });
+                const body = { magnet: t.magnet, title: t.title };
+                try {
+                    await api.bookTorrentAdd(olKey, body);
+                } catch (e) {
+                    const n = unmergedEdits(e);
+                    if (!n) throw e;
+                    if (!confirm(tr('edit.unmerged_confirm', { n }))) return;
+                    await api.bookTorrentAdd(olKey, body, true);
+                }
             } else {
                 onStarted?.(t);
                 await api.createDownload(req);

@@ -1,9 +1,27 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Output};
-use std::sync::{Condvar, Mutex, Once};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::thread::available_parallelism;
+use std::time::{Duration, Instant};
+
+pub const PGSRIP_BIN: &str = "pgsrip";
+pub const TESSERACT_BIN: &str = "tesseract";
+
+/// Longest one run of these programs may take before its whole process group
+/// (pgsrip's tesseract children included) is killed. A tesseract run once hung
+/// on a single subtitle frame for 47 minutes and held up every download behind
+/// it. Programs not listed, such as remux and transcode, run without a limit:
+/// a 4K remux can take hours.
+const JOB_LIMITS: &[(&str, Duration)] = &[
+    (PGSRIP_BIN, Duration::from_secs(20 * 60)),
+    (crate::subs::ALASS_BIN, Duration::from_secs(15 * 60)),
+    (crate::subs::FFSUBSYNC_BIN, Duration::from_secs(15 * 60)),
+    (crate::subs::WHISPER_SYNC_BIN, Duration::from_secs(45 * 60)),
+];
+/// How often a limited job is checked for having finished.
+const JOB_LIMIT_POLL: Duration = Duration::from_millis(500);
 
 static FFMPEG_FREE: Mutex<u32> = Mutex::new(0);
 static FFMPEG_CV: Condvar = Condvar::new();
@@ -96,8 +114,82 @@ pub fn throttled(cmd: Command) -> std::io::Result<Output> {
     throttled_tracked(cmd, Some((&op, &src)))
 }
 
+fn job_limit(cmd: &Command) -> Option<Duration> {
+    let program = Path::new(cmd.get_program())
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    JOB_LIMITS
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map(|(_, limit)| *limit)
+}
+
+/// Like Command::output, but kills the program and everything it started once
+/// it runs past `limit`.
+fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    use std::io::Read;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    // read both pipes while the program runs, so a full pipe cannot stall it
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = (stdout.join(), stderr.join());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("stopped after its {}s limit", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(JOB_LIMIT_POLL);
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
 pub fn throttled_tracked(mut cmd: Command, info: Option<(&str, &str)>) -> std::io::Result<Output> {
     ffmpeg_slots();
+    let limit = job_limit(&cmd);
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -145,7 +237,15 @@ pub fn throttled_tracked(mut cmd: Command, info: Option<(&str, &str)>) -> std::i
         if let Some(ref id) = job_id_ref {
             update_job_state(id, "running");
         }
-        let out = cmd.output();
+        let out = match limit {
+            Some(limit) => output_within(&mut cmd, limit),
+            None => cmd.output(),
+        };
+        if let Err(e) = &out {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                crate::pe!("[ffmpeg] {} {e}", cmd.get_program().to_string_lossy());
+            }
+        }
         {
             let mut g = FFMPEG_FREE.lock().unwrap_or_else(|e| e.into_inner());
             *g += 1;
@@ -494,18 +594,51 @@ pub fn is_text_sub(codec: &str) -> bool {
     )
 }
 
+/// Languages tesseract has data for, from `tesseract --list-langs`, read once.
+fn ocr_languages() -> &'static std::collections::HashSet<String> {
+    static LANGS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    LANGS.get_or_init(|| {
+        let listed = Command::new(TESSERACT_BIN)
+            .arg("--list-langs")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let langs: std::collections::HashSet<String> = listed
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.contains(' '))
+            .collect();
+        crate::pi!("[ocr] tesseract languages: {langs:?}");
+        langs
+    })
+}
+
+/// Whether image subtitles in this language can be read with OCR here.
+pub fn can_ocr(lang: &str) -> bool {
+    crate::lang::ocr_code(lang).is_some_and(|code| ocr_languages().contains(code))
+}
+
 pub fn is_pgs_sub(codec: &str) -> bool {
     matches!(codec, "hdmv_pgs_subtitle" | "pgs" | "pgssub")
 }
 
-pub fn extract_pgs_track(video: &Path, track_index: u32, dest_sup: &Path) -> Result<(), String> {
-    if let Some(parent) = dest_sup.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Copies image subtitle tracks into .sup files, reading the video once however
+/// many tracks there are (a 4K film can be 60 GB).
+pub fn extract_pgs_tracks(
+    video: &Path,
+    tracks: &[(u32, std::path::PathBuf)],
+) -> Result<(), String> {
+    if tracks.is_empty() {
+        return Ok(());
     }
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-i"])
-        .arg(video)
-        .args([
+    cmd.args(["-y", "-i"]).arg(video);
+    for (track_index, dest_sup) in tracks {
+        if let Some(parent) = dest_sup.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        cmd.args([
             "-map",
             &format!("0:{track_index}"),
             "-c:s",
@@ -514,6 +647,7 @@ pub fn extract_pgs_track(video: &Path, track_index: u32, dest_sup: &Path) -> Res
             "sup",
         ])
         .arg(dest_sup);
+    }
     let out = throttled(cmd).map_err(|e| format!("ffmpeg spawn: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
@@ -521,8 +655,72 @@ pub fn extract_pgs_track(video: &Path, track_index: u32, dest_sup: &Path) -> Res
     Ok(())
 }
 
+/// Seconds read before a seek point with the fast input seek, so the exact
+/// seek that follows lands on a decoded frame.
+const PRESEEK_SECS: f64 = 3.0;
+
+fn run_cut(cmd: Command, what: &str) -> Result<(), String> {
+    let out = throttled(cmd).map_err(|e| format!("{what}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "{what}: {}",
+        stderr.lines().rev().take(4).collect::<Vec<_>>().join(" | ")
+    ))
+}
+
+fn seek_args(cmd: &mut Command, src: &Path, at: f64) {
+    let fast = (at - PRESEEK_SECS).max(0.0);
+    cmd.args(["-y", "-ss", &format!("{fast:.3}"), "-i"])
+        .arg(src)
+        .args(["-ss", &format!("{:.3}", at - fast)]);
+}
+
+/// Cuts the first audio track of `src` from `start` for `duration` seconds into an AAC file.
+pub fn cut_audio(
+    src: &Path,
+    start: f64,
+    duration: f64,
+    bitrate: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let mut cmd = Command::new("ffmpeg");
+    seek_args(&mut cmd, src, start);
+    cmd.args([
+        "-t",
+        &format!("{duration:.3}"),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        bitrate,
+    ])
+    .arg(dest);
+    run_cut(cmd, "cut audio")
+}
+
+/// Saves the video frame at `at` seconds as a JPEG `height` pixels tall.
+pub fn grab_frame(src: &Path, at: f64, height: u32, dest: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("ffmpeg");
+    seek_args(&mut cmd, src, at);
+    cmd.args([
+        "-frames:v",
+        "1",
+        "-vf",
+        &format!("scale=-2:{height}"),
+        "-q:v",
+        "4",
+    ])
+    .arg(dest);
+    run_cut(cmd, "grab frame")
+}
+
 pub fn ocr_pgs_to_srt(sup: &Path, lang: &str) -> Result<std::path::PathBuf, String> {
-    let mut cmd = Command::new("pgsrip");
+    let mut cmd = Command::new(PGSRIP_BIN);
     cmd.args(["--language", lang, "--force"]).arg(sup);
     let out = throttled(cmd).map_err(|e| format!("pgsrip spawn: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -931,4 +1129,57 @@ fn json_str(v: &serde_json::Value, key: &str) -> Option<String> {
 
 fn json_bool(v: &serde_json::Value, key: &str) -> Option<bool> {
     v.get(key).and_then(|x| x.as_bool())
+}
+
+#[cfg(test)]
+mod job_limit_tests {
+    use super::*;
+
+    /// A shell that starts a child which outlives the limit, like pgsrip's tesseract.
+    fn sleeper(secs: u32) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", &format!("Start-Sleep {secs}")]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("sleep {secs} & wait")]);
+            c
+        }
+    }
+
+    #[test]
+    fn a_job_past_its_limit_is_stopped() {
+        let started = Instant::now();
+        let err = output_within(&mut sleeper(30), Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_job_within_its_limit_returns_its_output() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo hi"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hi"]);
+            c
+        };
+        let out = output_within(&mut cmd, Duration::from_secs(20)).unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    }
+
+    #[test]
+    fn only_listed_programs_have_a_limit() {
+        assert!(job_limit(&Command::new(PGSRIP_BIN)).is_some());
+        assert!(job_limit(&Command::new("/usr/local/bin/alass")).is_some());
+        assert!(job_limit(&Command::new("ffmpeg")).is_none());
+    }
 }

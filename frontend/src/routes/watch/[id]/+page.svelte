@@ -67,7 +67,14 @@
         });
     }
 
+    /** a start time asked for in the link (?t=seconds), e.g. from a flashcard */
+    const startQuery = $derived(Number(page.url.searchParams.get('t')));
+
     async function loadResume(mediaId: string, episodeId?: string) {
+        if (startQuery > 0) {
+            resumeAt = startQuery;
+            return;
+        }
         try {
             const p = await api.getProgress(mediaId, episodeId);
             resumeAt = p && !p.completed && p.position > 5 ? p.position : 0;

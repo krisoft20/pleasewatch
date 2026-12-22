@@ -1175,56 +1175,16 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
                 crate::pi!("[downloads] S{season:02}E{episode:02} ready -> {dest}, subs continue in background");
                 spawn_audio_pregen(dest.clone());
 
-                state.subs_busy.lock().await.insert(ep_id.clone());
-                let subs_dir = format!("{ep_dir}/subs");
-                if let Some(p) = src_probe.as_ref() {
-                    persist_subtitles(
-                        state,
-                        &ep_id,
-                        &p.subtitle_tracks,
-                        &src,
-                        Path::new(&subs_dir),
-                    )
-                    .await;
-                }
-                if let Some(parent) = src.parent() {
-                    import_sidecar_subs(
-                        state,
-                        &ep_id,
-                        parent,
-                        Path::new(&ep_dir),
-                        Some((season, episode)),
-                    )
-                    .await;
-                }
-                if let Some(tid) = media.tmdb_id {
-                    let existing = {
-                        let db = state.db.lock().await;
-                        db.list_subtitles_for_owner(&ep_id).unwrap_or_default()
-                    };
-                    let langs_needed: Vec<&str> = ["en", "pl"]
-                        .iter()
-                        .copied()
-                        .filter(|l| !existing.iter().any(|s| sub_lang_matches(&s.language, l)))
-                        .collect();
-                    if !langs_needed.is_empty() {
-                        crate::pi!("[downloads] S{season:02}E{episode:02} fetching wyzie for {:?} (have {} other tracks)", langs_needed, existing.len());
-                        crate::subs::auto_fetch_for_owner(
-                            state,
-                            &ep_id,
-                            tid,
-                            Some(season),
-                            Some(episode),
-                            &langs_needed,
-                        )
-                        .await;
-                    } else {
-                        crate::pi!(
-                            "[downloads] S{season:02}E{episode:02} already has en+pl, skip wyzie"
-                        );
-                    }
-                }
-                state.subs_busy.lock().await.remove(&ep_id);
+                take_subtitles(
+                    state,
+                    &ep_id,
+                    &src,
+                    src_probe.as_ref(),
+                    Path::new(&ep_dir),
+                    Some((season, episode)),
+                    media.tmdb_id,
+                )
+                .await;
 
                 let s_intro = state.clone();
                 let mid_intro = row.media_id.clone();
@@ -1330,50 +1290,16 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
             );
             spawn_audio_pregen(dest.clone());
 
-            state.subs_busy.lock().await.insert(owner_id.clone());
-            let subs_dir = format!("{dest_dir}/subs");
-            if let Some(p) = src_probe.as_ref() {
-                persist_subtitles(
-                    state,
-                    &owner_id,
-                    &p.subtitle_tracks,
-                    &src,
-                    Path::new(&subs_dir),
-                )
-                .await;
-            }
-            if let Some(parent) = src.parent() {
-                import_sidecar_subs(state, &owner_id, parent, Path::new(&dest_dir), ep_se).await;
-            }
-            if let Some(tid) = media.tmdb_id {
-                let existing = {
-                    let db = state.db.lock().await;
-                    db.list_subtitles_for_owner(&owner_id).unwrap_or_default()
-                };
-                let langs_needed: Vec<&str> = ["en", "pl"]
-                    .iter()
-                    .copied()
-                    .filter(|l| !existing.iter().any(|s| sub_lang_matches(&s.language, l)))
-                    .collect();
-                if !langs_needed.is_empty() {
-                    let (s_n, e_n) = ep_se.map_or((None, None), |(s, e)| (Some(s), Some(e)));
-                    crate::pi!(
-                        "[downloads] {owner_id} fetching wyzie for {:?} (have {} other tracks)",
-                        langs_needed,
-                        existing.len()
-                    );
-                    crate::subs::auto_fetch_for_owner(
-                        state,
-                        &owner_id,
-                        tid,
-                        s_n,
-                        e_n,
-                        &langs_needed,
-                    )
-                    .await;
-                }
-            }
-            state.subs_busy.lock().await.remove(&owner_id);
+            take_subtitles(
+                state,
+                &owner_id,
+                &src,
+                src_probe.as_ref(),
+                Path::new(&dest_dir),
+                ep_se,
+                media.tmdb_id,
+            )
+            .await;
         }
 
         if !landed_any && pack_complete {
@@ -1432,26 +1358,6 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
     }
 
     Ok(())
-}
-
-fn sub_lang_matches(sub_lang: &str, want: &str) -> bool {
-    let s = sub_lang.to_lowercase();
-    let w = want.to_lowercase();
-    if s == w {
-        return true;
-    }
-    match w.as_str() {
-        "en" => matches!(s.as_str(), "eng" | "english"),
-        "pl" => matches!(s.as_str(), "pol" | "polish"),
-        "de" => matches!(s.as_str(), "ger" | "deu" | "german"),
-        "fr" => matches!(s.as_str(), "fre" | "fra" | "french"),
-        "es" => matches!(s.as_str(), "spa" | "spanish"),
-        "it" => matches!(s.as_str(), "ita" | "italian"),
-        "pt" => matches!(s.as_str(), "por" | "portuguese"),
-        "ru" => matches!(s.as_str(), "rus" | "russian"),
-        "ja" => matches!(s.as_str(), "jpn" | "japanese"),
-        _ => false,
-    }
 }
 
 fn is_video_basename(name: &str) -> bool {
@@ -1777,15 +1683,66 @@ fn saved_sub_label(track: &crate::ffmpeg::SubtitleTrack, n: usize) -> String {
     }
 }
 
-async fn persist_subtitles(
+/// Languages fetched from subtitle sites when a video brings none of its own in them.
+const WANTED_SUB_LANGS: &[&str] = &["en", "pl"];
+/// Videos whose subtitles are worked on at the same time after landing. The work
+/// is mostly OCR and whisper, already capped by the job slots in ffmpeg.rs; one at
+/// a time keeps episodes in arrival order.
+const SUBS_QUEUE_WIDTH: usize = 1;
+static SUBS_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SUBS_QUEUE_WIDTH);
+
+/// An image subtitle track copied out of the source, waiting for OCR.
+struct ImageTrack {
+    track: crate::ffmpeg::SubtitleTrack,
+    sup: PathBuf,
+    label: String,
+    is_default: bool,
+}
+
+/// Subtitles for a video just landed in `dest_dir`. Tracks are read out of the
+/// source now, while the torrent's files are still on disk. OCR of image tracks
+/// and fetching and syncing missing languages need only the landed files, so they
+/// are queued and the poller goes on to the next download.
+async fn take_subtitles(
+    state: &Arc<AppState>,
+    owner_id: &str,
+    src: &Path,
+    src_probe: Option<&crate::ffmpeg::MediaProbe>,
+    dest_dir: &Path,
+    se: Option<(i32, i32)>,
+    tmdb_id: Option<i64>,
+) {
+    state.subs_busy.lock().await.insert(owner_id.to_string());
+    let tracks = src_probe.map_or(&[][..], |p| p.subtitle_tracks.as_slice());
+    let images = copy_subtitle_tracks(state, owner_id, tracks, src, &dest_dir.join("subs")).await;
+    if let Some(parent) = src.parent() {
+        import_sidecar_subs(state, owner_id, parent, dest_dir, se).await;
+    }
+
+    let state = state.clone();
+    let owner_id = owner_id.to_string();
+    tokio::spawn(async move {
+        let _turn = SUBS_QUEUE.acquire().await;
+        ocr_image_tracks(&state, &owner_id, images).await;
+        if let Some(tmdb_id) = tmdb_id {
+            fetch_missing_subs(&state, &owner_id, tmdb_id, se).await;
+        }
+        state.subs_busy.lock().await.remove(&owner_id);
+    });
+}
+
+/// Saves the text subtitle tracks of `video` and copies out the image tracks worth
+/// reading with OCR: those in a language tesseract has data for and with no text
+/// track of their own. All image tracks come out in one pass over the file.
+async fn copy_subtitle_tracks(
     state: &Arc<AppState>,
     owner_id: &str,
     tracks: &[crate::ffmpeg::SubtitleTrack],
-    video_path: &Path,
+    video: &Path,
     subs_dir: &Path,
-) {
+) -> Vec<ImageTrack> {
     if tracks.is_empty() {
-        return;
+        return vec![];
     }
     let _ = std::fs::create_dir_all(subs_dir);
 
@@ -1794,99 +1751,169 @@ async fn persist_subtitles(
         .filter(|t| crate::ffmpeg::is_text_sub(&t.codec))
         .cloned()
         .collect();
-    let pgs_tracks: Vec<crate::ffmpeg::SubtitleTrack> = tracks
-        .iter()
-        .filter(|t| crate::ffmpeg::is_pgs_sub(&t.codec))
-        .cloned()
-        .collect();
 
-    let extracted = crate::ffmpeg::extract_all_subtitles(video_path, &text_tracks, subs_dir);
+    let extracted = crate::ffmpeg::extract_all_subtitles(video, &text_tracks, subs_dir);
     for (i, sub_path) in extracted {
         let track = &text_tracks[i];
-        let (lang, label) = if track.language == "und" || track.language.is_empty() {
+        let mut t = track.clone();
+        if track.language.is_empty() || track.language == crate::lang::UNKNOWN_LANG {
             match crate::subs::detect_lang_from_file(&sub_path) {
                 Some(code) => {
-                    let canon = match code {
-                        "eng" => "eng",
-                        "pol" => "pol",
-                        _ => code,
-                    };
                     crate::pi!(
-                        "[subs] track {} und -> detected {} from content",
-                        track.index,
-                        canon
+                        "[subs] track {} und -> detected {code} from content",
+                        track.index
                     );
-                    let mut t = track.clone();
-                    t.language = canon.to_string();
-                    (canon.to_string(), saved_sub_label(&t, i))
+                    t.language = code.to_string();
                 }
                 None => {
                     crate::pi!(
                         "[subs] track {} und, content detection inconclusive",
                         track.index
                     );
-                    (track.language.clone(), saved_sub_label(track, i))
                 }
             }
-        } else {
-            (track.language.clone(), saved_sub_label(track, i))
-        };
-        save_track_sub(state, owner_id, &lang, &label, &sub_path, i == 0).await;
+        }
+        let label = saved_sub_label(&t, i);
+        save_track_sub(state, owner_id, &t.language, &label, &sub_path, i == 0).await;
     }
 
-    for (idx, track) in pgs_tracks.iter().enumerate() {
-        let lang_ietf = match track.language.as_str() {
-            "en" | "eng" => "en",
-            "pl" | "pol" => "pl",
-            "de" | "ger" | "deu" => "de",
-            "fr" | "fre" | "fra" => "fr",
-            "es" | "spa" => "es",
-            "it" | "ita" => "it",
-            "pt" | "por" => "pt",
-            "ru" | "rus" => "ru",
-            "ja" | "jpn" => "ja",
-            other => other,
-        };
-        let stem = video_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("video");
-        let sup_path = subs_dir.join(format!("{stem}.t{}.{lang_ietf}.sup", track.index));
-        if let Err(e) = crate::ffmpeg::extract_pgs_track(video_path, track.index, &sup_path) {
-            crate::pe!("[ocr] extract pgs track {} failed: {e}", track.index);
-            continue;
+    let stem = video
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let mut images = Vec::new();
+    for track in image_tracks_to_read(tracks, crate::ffmpeg::can_ocr) {
+        let n = images.len();
+        let lang = ocr_lang(track);
+        images.push(ImageTrack {
+            sup: subs_dir.join(format!("{stem}.t{}.{lang}.sup", track.index)),
+            label: format!("{} (ocr)", saved_sub_label(track, text_tracks.len() + n)),
+            is_default: n == 0 && text_tracks.is_empty(),
+            track: track.clone(),
+        });
+    }
+    let wanted: Vec<(u32, PathBuf)> = images
+        .iter()
+        .map(|i| (i.track.index, i.sup.clone()))
+        .collect();
+    if let Err(e) = crate::ffmpeg::extract_pgs_tracks(video, &wanted) {
+        crate::pe!("[ocr] extracting {} image tracks failed: {e}", wanted.len());
+        for i in &images {
+            let _ = std::fs::remove_file(&i.sup);
         }
-        crate::pi!("[ocr] pgs track {} -> {}", track.index, sup_path.display());
-        let srt_path = match crate::ffmpeg::ocr_pgs_to_srt(&sup_path, lang_ietf) {
+        return vec![];
+    }
+    images
+}
+
+/// Image subtitle tracks worth reading with OCR: in a language `can_ocr` accepts,
+/// and with no text track in the same language (text is exact, OCR is not).
+fn image_tracks_to_read(
+    tracks: &[crate::ffmpeg::SubtitleTrack],
+    can_ocr: impl Fn(&str) -> bool,
+) -> Vec<&crate::ffmpeg::SubtitleTrack> {
+    let has_text = |lang: &str| {
+        tracks.iter().any(|t| {
+            crate::ffmpeg::is_text_sub(&t.codec) && crate::lang::same_lang(&t.language, lang)
+        })
+    };
+    tracks
+        .iter()
+        .filter(|t| crate::ffmpeg::is_pgs_sub(&t.codec))
+        .filter(|t| {
+            let skip = if has_text(&t.language) {
+                Some("a text track has it")
+            } else if !can_ocr(&t.language) {
+                Some("no OCR data for it")
+            } else {
+                None
+            };
+            if let Some(why) = skip {
+                crate::pi!("[ocr] skip image track {} ({}): {why}", t.index, t.language);
+            }
+            skip.is_none()
+        })
+        .collect()
+}
+
+/// The language code pgsrip takes (ISO 639-1 where there is one).
+fn ocr_lang(track: &crate::ffmpeg::SubtitleTrack) -> &str {
+    crate::lang::iso1_code(&track.language).unwrap_or(&track.language)
+}
+
+async fn ocr_image_tracks(state: &Arc<AppState>, owner_id: &str, images: Vec<ImageTrack>) {
+    for image in images {
+        let lang = ocr_lang(&image.track);
+        let srt = match crate::ffmpeg::ocr_pgs_to_srt(&image.sup, lang) {
             Ok(p) => p,
             Err(e) => {
-                crate::pe!("[ocr] pgsrip {lang_ietf} failed: {e}");
+                crate::pe!(
+                    "[ocr] pgsrip {lang} track {} failed: {e}",
+                    image.track.index
+                );
+                let _ = std::fs::remove_file(&image.sup);
                 continue;
             }
         };
-        let vtt_path = subs_dir.join(format!("{lang_ietf}_{}.vtt", track.index));
-        if !crate::ffmpeg::convert_sub(&srt_path, &vtt_path, lang_ietf) {
-            crate::pe!("[ocr] srt->vtt convert failed for {}", srt_path.display());
+        let vtt = image
+            .sup
+            .with_file_name(format!("{lang}_{}.vtt", image.track.index));
+        let converted = crate::ffmpeg::convert_sub(&srt, &vtt, lang);
+        let _ = std::fs::remove_file(&image.sup);
+        let _ = std::fs::remove_file(&srt);
+        if !converted {
+            crate::pe!(
+                "[ocr] srt->vtt convert failed for track {}",
+                image.track.index
+            );
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&vtt_path) {
-            let flat = flatten_vtt_cues(&raw);
-            let _ = std::fs::write(&vtt_path, flat);
+        if let Ok(raw) = std::fs::read_to_string(&vtt) {
+            let _ = std::fs::write(&vtt, flatten_vtt_cues(&raw));
         }
-        let _ = std::fs::remove_file(&sup_path);
-        let _ = std::fs::remove_file(&srt_path);
-        let label = format!("{} (ocr)", saved_sub_label(track, text_tracks.len() + idx));
         save_track_sub(
             state,
             owner_id,
-            &track.language,
-            &label,
-            &vtt_path,
-            idx == 0 && text_tracks.is_empty(),
+            &image.track.language,
+            &image.label,
+            &vtt,
+            image.is_default,
         )
         .await;
-        crate::pi!("[ocr] {lang_ietf} track {} ready", track.index);
+        crate::pi!("[ocr] {lang} track {} ready", image.track.index);
     }
+}
+
+/// Fetches and syncs WANTED_SUB_LANGS the video has no subtitles in yet.
+async fn fetch_missing_subs(
+    state: &Arc<AppState>,
+    owner_id: &str,
+    tmdb_id: i64,
+    se: Option<(i32, i32)>,
+) {
+    let existing = {
+        let db = state.db.lock().await;
+        db.list_subtitles_for_owner(owner_id).unwrap_or_default()
+    };
+    let missing: Vec<&str> = WANTED_SUB_LANGS
+        .iter()
+        .copied()
+        .filter(|l| {
+            !existing
+                .iter()
+                .any(|s| crate::lang::same_lang(&s.language, l))
+        })
+        .collect();
+    if missing.is_empty() {
+        crate::pi!("[downloads] {owner_id} already has {WANTED_SUB_LANGS:?}, nothing to fetch");
+        return;
+    }
+    crate::pi!(
+        "[downloads] {owner_id} fetching {missing:?} (has {} other tracks)",
+        existing.len()
+    );
+    let (season, episode) = se.unzip();
+    crate::subs::auto_fetch_for_owner(state, owner_id, tmdb_id, season, episode, &missing).await;
 }
 
 const SUB_LINE_TARGET: usize = 42;
@@ -2387,34 +2414,16 @@ pub async fn ingest_local(
 
     spawn_audio_pregen(dest);
 
-    state.subs_busy.lock().await.insert(owner_id.clone());
-    let subs_dir = format!("{dest_dir}/subs");
-    if let Some(p) = src_probe.as_ref() {
-        persist_subtitles(
-            state,
-            &owner_id,
-            &p.subtitle_tracks,
-            src,
-            Path::new(&subs_dir),
-        )
-        .await;
-    }
-    if let Some(parent) = src.parent() {
-        import_sidecar_subs(state, &owner_id, parent, Path::new(&dest_dir), ep_se).await;
-    }
-    if let Some(tid) = media.tmdb_id {
-        let have = {
-            let db = state.db.lock().await;
-            db.list_subtitles_for_owner(&owner_id)
-                .map(|v| v.len())
-                .unwrap_or(0)
-        };
-        if have == 0 {
-            let (s_n, e_n) = ep_se.map_or((None, None), |(s, e)| (Some(s), Some(e)));
-            crate::subs::auto_fetch_for_owner(state, &owner_id, tid, s_n, e_n, &["en", "pl"]).await;
-        }
-    }
-    state.subs_busy.lock().await.remove(&owner_id);
+    take_subtitles(
+        state,
+        &owner_id,
+        src,
+        src_probe.as_ref(),
+        Path::new(&dest_dir),
+        ep_se,
+        media.tmdb_id,
+    )
+    .await;
 
     Ok(owner_id)
 }
@@ -2447,7 +2456,37 @@ fn spawn_audio_pregen(dest: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fits_marker, flatten_vtt_cues, split_dialog};
+    use super::{fits_marker, flatten_vtt_cues, image_tracks_to_read, split_dialog};
+
+    fn track(index: u32, language: &str, codec: &str) -> crate::ffmpeg::SubtitleTrack {
+        crate::ffmpeg::SubtitleTrack {
+            index,
+            language: language.into(),
+            label: String::new(),
+            codec: codec.into(),
+            forced: false,
+            hearing_impaired: false,
+        }
+    }
+
+    #[test]
+    fn ocr_only_for_languages_with_data_and_no_text_track() {
+        // the Iron Man 2 case: English as text and image, image tracks in other languages
+        let tracks = [
+            track(12, "eng", "subrip"),
+            track(14, "eng", "hdmv_pgs_subtitle"),
+            track(16, "fre", "hdmv_pgs_subtitle"),
+            track(18, "pol", "hdmv_pgs_subtitle"),
+            track(22, "jpn", "hdmv_pgs_subtitle"),
+        ];
+        let installed =
+            |lang: &str| ["eng", "pol"].contains(&crate::lang::ocr_code(lang).unwrap_or(""));
+        let picked: Vec<u32> = image_tracks_to_read(&tracks, installed)
+            .iter()
+            .map(|t| t.index)
+            .collect();
+        assert_eq!(picked, vec![18]);
+    }
     use crate::jackett::parse_title;
 
     fn cue(text: &str) -> String {
@@ -2655,6 +2694,10 @@ fn is_bait(title: &str, book: bool) -> bool {
         return true;
     }
     !book && [".zip", ".rar", ".7z"].iter().any(|e| t.ends_with(e))
+}
+
+pub fn files_are_bait(names: &[String]) -> bool {
+    names.iter().any(|n| is_bait(n, true)) && !names.iter().any(|n| is_video_basename(n))
 }
 
 #[test]

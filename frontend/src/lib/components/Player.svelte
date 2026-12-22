@@ -12,6 +12,9 @@
     import WatchTogetherPanel from './player/WatchTogetherPanel.svelte';
     import NextEpisodeOverlay from './player/NextEpisodeOverlay.svelte';
     import CreditsOverlay from './player/CreditsOverlay.svelte';
+    import LearnWord from './player/LearnWord.svelte';
+    import { learn } from '#lib/learn.svelte.ts';
+    import { bcp47Of, iso1Of } from '#lib/langs.ts';
 
     import Icon from './Icon.svelte';
 
@@ -30,7 +33,7 @@
         expectedPosition
     } from '#lib/stores/watchTogether.ts';
     import type { ChatMessage } from '#lib/stores/watchTogether.ts';
-    import { t } from '#lib/i18n.ts';
+    import { t, lang as uiLang } from '#lib/i18n.ts';
 
     let {
         src,
@@ -131,6 +134,10 @@
     let subBgOpacity = $state(localStorage.getItem('player-sub-bg-opacity') || '75');
     let subBgJoin = $state(localStorage.getItem('player-sub-bg-join') === 'true');
     let subSync = $state(parseFloat(localStorage.getItem('player-sub-sync') || '0'));
+    const LEARN_MODE_KEY = 'player-learn';
+    const LEARN_PAUSE_KEY = 'player-learn-pause';
+    let learnMode = $state(localStorage.getItem(LEARN_MODE_KEY) === 'true');
+    let learnAutoPause = $state(localStorage.getItem(LEARN_PAUSE_KEY) === 'true');
     let subYOffset = $state(parseInt(localStorage.getItem('player-sub-y') || ('ontouchend' in window ? '-30' : '0')));
     let subCacheBust = $state(Date.now());
     let showShareModal = $state(false);
@@ -403,6 +410,7 @@
     }
 
     onMount(() => {
+        learn.ensureStatus();
         prevHtmlOverflow = document.documentElement.style.overflow;
         prevBodyOverflow = document.body.style.overflow;
         prevHtmlGutter = document.documentElement.style.scrollbarGutter;
@@ -1486,7 +1494,8 @@
         return videoEl.querySelectorAll('track')[index]?.track ?? null;
     }
 
-    const WORD_RE = /\p{L}+(?:'\p{L}+)*/gu;
+    /** A word, with short forms joined by any apostrophe subtitles use (geht's, geht’s). */
+    const WORD_RE = /\p{L}+(?:['\u2019\u02BC]\p{L}+)*/gu;
 
     function wrapWords(html: string): string {
         return html
@@ -1501,7 +1510,7 @@
 
     function cueLinesOf(cues: TextTrackCueList | VTTCue[] | null | undefined): string[] {
         if (!cues || cues.length === 0) return [];
-        const wrap = secondSubIndex >= 0;
+        const wrap = secondSubIndex >= 0 || learnOn;
         const items: string[] = [];
         for (let i = 0; i < cues.length; i++) {
             const cue = cues[i] as VTTCue;
@@ -1590,7 +1599,8 @@
         secondPlain = plainOf(picked);
     }
 
-    const ALIGN_LANGS = /^(en|eng|english|pl|pol|polish|de|ger|deu|german)$/i;
+    /** languages the word aligner has vectors for */
+    const ALIGN_LANGS = ['en', 'pl', 'de'];
     const alignCache = new Map<string, [string, string][]>();
     let alignPairs: [string, string][] = [];
     let subsEl = $state<HTMLDivElement | null>(null);
@@ -1601,7 +1611,7 @@
         const la = subtitles[selectedSubIndex]?.language ?? '';
         const lb = subtitles[secondSubIndex]?.language ?? '';
         alignPairs = [];
-        if (!a || !b || !ALIGN_LANGS.test(la) || !ALIGN_LANGS.test(lb)) return;
+        if (!a || !b || !ALIGN_LANGS.includes(iso1Of(la) ?? '') || !ALIGN_LANGS.includes(iso1Of(lb) ?? '')) return;
         const key = `${la}|${lb}|${a}|${b}`;
         const hit = alignCache.get(key);
         if (hit) {
@@ -1621,32 +1631,11 @@
         subsEl?.querySelectorAll('.is-hl').forEach((el) => el.classList.remove('is-hl'));
     }
 
-    const TTS_LANG: Record<string, string> = {
-        en: 'en-US',
-        eng: 'en-US',
-        english: 'en-US',
-        pl: 'pl-PL',
-        pol: 'pl-PL',
-        polish: 'pl-PL',
-        de: 'de-DE',
-        ger: 'de-DE',
-        deu: 'de-DE',
-        german: 'de-DE',
-        es: 'es-ES',
-        spa: 'es-ES',
-        fr: 'fr-FR',
-        fre: 'fr-FR',
-        fra: 'fr-FR',
-        it: 'it-IT',
-        ita: 'it-IT',
-        pt: 'pt-PT',
-        por: 'pt-PT'
-    };
     let ttsSeq = 0;
 
     function speakWord(word: string, lang: string) {
         if (typeof speechSynthesis === 'undefined') return;
-        const bcp = TTS_LANG[lang.toLowerCase()] ?? lang;
+        const bcp = bcp47Of(lang);
         const u = new SpeechSynthesisUtterance(word);
         u.lang = bcp;
         const voice = speechSynthesis
@@ -1669,7 +1658,10 @@
         if (!el || !subsEl) return;
         const w = el.dataset.w;
         const fromSecond = !!el.closest('.custom-sub-second');
-        if (e.type === 'click') {
+        if (e.type === 'click' && learnOn && !fromSecond) {
+            e.stopPropagation();
+            openLearnWord(el.textContent ?? w ?? '');
+        } else if (e.type === 'click') {
             e.stopPropagation();
             const lang = subtitles[fromSecond ? secondSubIndex : selectedSubIndex]?.language ?? '';
             if (w) speakWord(w, lang);
@@ -1681,6 +1673,155 @@
             if (!!span.closest('.custom-sub-second') !== fromSecond && partners.includes(span.dataset.w ?? '')) {
                 span.classList.add('is-hl');
             }
+        });
+    }
+
+    // ---- learning mode -------------------------------------------------------
+    /** Seconds before a line ends at which auto-pause stops the video. */
+    const AUTO_PAUSE_LEAD = 0.08;
+    /** How often the auto-pause check runs while playing. */
+    const AUTO_PAUSE_POLL_MS = 50;
+    /** A line counts as started this many seconds before its cue begins. */
+    const LINE_EPS = 0.05;
+
+    const learnLang = $derived.by(() => {
+        learn.status;
+        return learn.learnable(subtitles[selectedSubIndex]?.language);
+    });
+    const learnAvailable = $derived.by(() => {
+        learn.status;
+        return subtitles.some((s) => learn.learnable(s.language));
+    });
+    const learnOn = $derived(learnMode && !!learnLang);
+    /** language of the explanations: the second track's, else the interface's */
+    const glossLang = $derived(
+        (secondSubIndex >= 0 && secondSubIndex !== selectedSubIndex
+            ? iso1Of(subtitles[secondSubIndex]?.language)
+            : null) ?? $uiLang.toLowerCase()
+    );
+    let learnWord = $state<string | null>(null);
+    let revealSecond = $state(false);
+    let pauseAtEnd: number | null = null;
+
+    function setLearnMode(on: boolean) {
+        learnMode = on;
+        learnWord = null;
+        try {
+            localStorage.setItem(LEARN_MODE_KEY, String(on));
+        } catch {}
+    }
+
+    function setLearnAutoPause(on: boolean) {
+        learnAutoPause = on;
+        try {
+            localStorage.setItem(LEARN_PAUSE_KEY, String(on));
+        } catch {}
+    }
+
+    $effect(() => {
+        if (learnLang && learnMode) learn.loadWords(learnLang);
+    });
+
+    // colour the words of the learned line by how well they are known
+    $effect(() => {
+        activeCueLines;
+        learn.version;
+        const lang = learnLang;
+        if (!learnOn || !lang) return;
+        tick().then(() => {
+            if (!subsEl) return;
+            const spans = [...subsEl.querySelectorAll<HTMLElement>('.w')].filter(
+                (s) => !s.closest('.custom-sub-second')
+            );
+            // written as shown: German capitalises nouns, so case tells words apart
+            const words = spans.map((s) => s.textContent ?? '');
+            const missing = words.filter((w) => w && learn.lemmaOf(lang, w) === undefined);
+            if (missing.length > 0) {
+                learn.resolve(lang, missing);
+                return;
+            }
+            for (const s of spans) s.dataset.s = learn.statusOf(lang, s.textContent ?? '');
+        });
+    });
+
+    // a new line hides the translation again and sets where auto-pause stops
+    $effect(() => {
+        mainPlain;
+        revealSecond = false;
+        const cues = untrack(() => (videoEl && selectedSubIndex >= 0 ? currentSubTrack()?.activeCues : null));
+        let end = -Infinity;
+        for (let i = 0; cues && i < cues.length; i++) end = Math.max(end, cues[i].endTime);
+        pauseAtEnd = end > 0 ? end : null;
+    });
+
+    $effect(() => {
+        if (!learnOn || !learnAutoPause || !playing) return;
+        const timer = setInterval(() => {
+            if (!videoEl || pauseAtEnd == null || videoEl.paused) return;
+            if (videoEl.currentTime >= pauseAtEnd - AUTO_PAUSE_LEAD) {
+                pauseAtEnd = null;
+                videoEl.pause();
+                sendPause(videoEl.currentTime);
+            }
+        }, AUTO_PAUSE_POLL_MS);
+        return () => clearInterval(timer);
+    });
+
+    function mainCues(): VTTCue[] {
+        const cues = currentSubTrack()?.cues;
+        return cues ? (Array.from(cues) as VTTCue[]) : [];
+    }
+
+    /** Jumps to the previous (-1), current (0) or next (1) line and plays it. */
+    function gotoLine(dir: -1 | 0 | 1) {
+        if (!videoEl) return;
+        const cues = mainCues();
+        if (cues.length === 0) return;
+        const now = videoEl.currentTime;
+        let cur = -1;
+        for (let i = 0; i < cues.length && cues[i].startTime <= now + LINE_EPS; i++) cur = i;
+        const target = Math.max(0, Math.min(cues.length - 1, dir === 0 ? cur : cur + dir));
+        learnWord = null;
+        seekTo(cues[target].startTime);
+        if (videoEl.paused) videoEl.play();
+    }
+
+    function openLearnWord(word: string) {
+        if (!word || !learnLang) return;
+        learnWord = word;
+        if (videoEl && !videoEl.paused) {
+            videoEl.pause();
+            sendPause(videoEl.currentTime);
+        }
+    }
+
+    /** Start and end of the lines on screen. */
+    function activeLineSpan(): [number, number] | null {
+        const cues = selectedSubIndex >= 0 ? currentSubTrack()?.activeCues : null;
+        let from = Infinity;
+        let to = -Infinity;
+        for (let i = 0; cues && i < cues.length; i++) {
+            from = Math.min(from, cues[i].startTime);
+            to = Math.max(to, cues[i].endTime);
+        }
+        return to > from ? [from, to] : null;
+    }
+
+    async function saveLearnCard(lemma: string, headword: string, meaning: string) {
+        if (!learnLang || !learnWord) return;
+        const span = activeLineSpan();
+        await api.learnAddCard({
+            lang: learnLang,
+            lemma,
+            headword,
+            word: learnWord,
+            sentence: mainPlain,
+            translation: secondPlain || null,
+            meaning: meaning || null,
+            media_id: showMediaId || mediaId || null,
+            episode_id: currentEpisodeId ?? null,
+            start: span?.[0] ?? null,
+            end: span?.[1] ?? null
         });
     }
 
@@ -1912,8 +2053,21 @@
                 e.preventDefault();
                 adjustSpeed(0.1);
                 break;
+            case 'a':
+            case 's':
+            case 'd':
+                if (!learnOn) break;
+                e.preventDefault();
+                gotoLine(e.key === 'a' ? -1 : e.key === 's' ? 0 : 1);
+                break;
+            case 'r':
+                if (!learnOn) break;
+                e.preventDefault();
+                revealSecond = !revealSecond;
+                break;
             case 'Escape':
-                if (showEpisodeDrawer) showEpisodeDrawer = false;
+                if (learnWord) learnWord = null;
+                else if (showEpisodeDrawer) showEpisodeDrawer = false;
                 else if (showSubtitlePicker) showSubtitlePicker = false;
                 else if (isFullscreen) document.exitFullscreen?.();
                 break;
@@ -2378,8 +2532,30 @@
                 ? 'subs-up'
                 : ''}"
         >
+            {#if learnWord && learnLang}
+                <LearnWord
+                    lang={learnLang}
+                    gloss={glossLang}
+                    word={learnWord}
+                    {isMobile}
+                    onSpeak={(w) => speakWord(w, learnLang ?? '')}
+                    onSave={saveLearnCard}
+                    onClose={() => (learnWord = null)}
+                />
+            {/if}
             {#if secondCueLines.length > 0}
-                <div class="custom-sub-second">
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <div
+                    class="custom-sub-second"
+                    class:is-blurred={learnOn && !revealSecond}
+                    role="presentation"
+                    onclick={(e) => {
+                        if (learnOn && !revealSecond) {
+                            e.stopPropagation();
+                            revealSecond = true;
+                        }
+                    }}
+                >
                     {#each secondCueLines as line}
                         <div class="custom-sub-line">{@html line}</div>
                     {/each}
@@ -2453,7 +2629,12 @@
             </div>
         </div>
         <div class="sm:hidden mob-flex"></div>
-        <div class="bg-gradient-to-t from-black/90 via-black/50 to-transparent pt-4 sm:pt-20 pointer-events-auto">
+        <!-- the fade above the controls lets the mouse through to the subtitles under it -->
+        <div
+            class="bg-gradient-to-t from-black/90 via-black/50 to-transparent pt-4 sm:pt-20 pointer-events-none {controlsVisible
+                ? '[&>*]:pointer-events-auto'
+                : ''}"
+        >
             <div
                 bind:this={seekBarEl}
                 class="px-4 sm:px-10 pb-1 sm:pb-2 group/seek cursor-pointer relative"
@@ -2811,6 +2992,12 @@
             {secondSubIndex}
             {subtitles}
             {partyMode}
+            {learnAvailable}
+            learnReady={!!learnLang}
+            {learnMode}
+            {learnAutoPause}
+            onLearnMode={setLearnMode}
+            onLearnAutoPause={setLearnAutoPause}
             {syncErr}
             {syncing}
             {syncMethod}
@@ -3118,14 +3305,40 @@
     }
     .custom-subs :global(.w) {
         pointer-events: auto;
+        /* a word catches the mouse a little beyond its letters, half the gap to the next */
+        padding: 0.08em 0.12em;
+        margin: 0 -0.12em;
         border-radius: 0.15em;
         transition:
             background-color 0.12s,
             box-shadow 0.12s;
     }
+    .custom-subs :global(.w:hover) {
+        background-color: rgba(255, 255, 255, 0.16);
+    }
     .custom-subs :global(.w.is-hl) {
         background-color: rgba(255, 196, 0, 0.42);
         box-shadow: 0 0 0 0.08em rgba(255, 196, 0, 0.42);
+    }
+    .custom-sub-second.is-blurred {
+        filter: blur(0.32em);
+        pointer-events: auto;
+        cursor: pointer;
+        transition: filter 0.15s;
+    }
+    .custom-sub-second.is-blurred:hover {
+        filter: none;
+    }
+    .custom-subs :global(.w[data-s='new']) {
+        text-decoration: underline dotted rgba(140, 190, 255, 0.85);
+        text-decoration-thickness: 0.07em;
+        text-underline-offset: 0.18em;
+    }
+    .custom-subs :global(.w[data-s='learning']) {
+        color: #ffd666;
+    }
+    .custom-subs :global(.w) {
+        cursor: pointer;
     }
     .custom-sub-second {
         display: flex;

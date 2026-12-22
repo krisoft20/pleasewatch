@@ -31,6 +31,10 @@ struct Hit {
     seeders: i32,
     #[serde(rename = "leechers", default)]
     leechers: i32,
+    #[serde(rename = "infoUrl", default)]
+    info_url: Option<String>,
+    #[serde(rename = "ageHours", default)]
+    age_hours: f64,
 }
 
 impl Prowlarr {
@@ -122,8 +126,30 @@ impl Prowlarr {
             }
         };
 
+        let mut checks = tokio::task::JoinSet::new();
+        for (n, h) in hits.iter().enumerate() {
+            if h.age_hours > 72.0 || checks.len() >= 8 {
+                continue;
+            }
+            let Some(id) = h.info_url.as_deref().and_then(nyaa_id) else {
+                continue;
+            };
+            let (client, id) = (self.client.clone(), id.to_string());
+            checks.spawn(async move { (n, nyaa_is_bait(&client, &id).await) });
+        }
+        let mut bait = Vec::new();
+        while let Some(r) = checks.join_next().await {
+            if let Ok((n, true)) = r {
+                bait.push(n);
+            }
+        }
+
         let mut out = Vec::with_capacity(hits.len());
-        for h in hits {
+        for (n, h) in hits.into_iter().enumerate() {
+            if bait.contains(&n) {
+                println!("[prowlarr] dropped bait: {}", h.title);
+                continue;
+            }
             let magnet = h
                 .magnet_url
                 .filter(|m| !m.is_empty())
@@ -154,6 +180,89 @@ impl Prowlarr {
         }
         out
     }
+}
+
+fn nyaa_id(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("https://nyaa.si/view/")?;
+    let ok = !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit());
+    ok.then_some(id)
+}
+
+async fn nyaa_is_bait(client: &Client, id: &str) -> bool {
+    let url = format!("https://nyaa.si/download/{id}.torrent");
+    let req = client.get(&url).timeout(std::time::Duration::from_secs(6));
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return false,
+    };
+    match resp.bytes().await {
+        Ok(buf) => crate::downloads::files_are_bait(&torrent_names(&buf)),
+        Err(_) => false,
+    }
+}
+
+fn torrent_names(buf: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    walk(buf, &mut i, false, &mut out, 0);
+    out
+}
+
+fn walk(b: &[u8], i: &mut usize, keep: bool, out: &mut Vec<String>, depth: u8) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    match *b.get(*i)? {
+        b'i' => *i += b[*i..].iter().position(|c| *c == b'e')? + 1,
+        b'l' => {
+            *i += 1;
+            while *b.get(*i)? != b'e' {
+                walk(b, i, keep, out, depth + 1)?;
+            }
+            *i += 1;
+        }
+        b'd' => {
+            *i += 1;
+            while *b.get(*i)? != b'e' {
+                let key = bstr(b, i)?;
+                let named = key == b"name" || key == b"path";
+                walk(b, i, named, out, depth + 1)?;
+            }
+            *i += 1;
+        }
+        _ => {
+            let s = bstr(b, i)?;
+            if keep {
+                out.push(String::from_utf8_lossy(s).into_owned());
+            }
+        }
+    }
+    Some(())
+}
+
+fn bstr<'a>(b: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+    let colon = b.get(*i..)?.iter().position(|c| *c == b':')? + *i;
+    let n: usize = std::str::from_utf8(&b[*i..colon]).ok()?.parse().ok()?;
+    let end = colon.checked_add(1)?.checked_add(n)?;
+    let s = b.get(colon + 1..end)?;
+    *i = end;
+    Some(s)
+}
+
+#[test]
+fn torrent_file_names() {
+    let one = b"d8:announce3:url4:infod6:lengthi5e4:name8:show.exe12:piece lengthi1e6:pieces2:xxee";
+    assert_eq!(torrent_names(one), vec!["show.exe"]);
+    assert!(crate::downloads::files_are_bait(&torrent_names(one)));
+
+    let pack = b"d4:infod5:filesld6:lengthi1e4:pathl8:ep01.mkveed6:lengthi1e4:pathl3:sub9:setup.exeeee4:name4:packee";
+    let names = torrent_names(pack);
+    assert_eq!(names, vec!["ep01.mkv", "sub", "setup.exe", "pack"]);
+    assert!(!crate::downloads::files_are_bait(&names));
+
+    assert!(torrent_names(b"d4:name99:short").is_empty());
+    assert_eq!(nyaa_id("https://nyaa.si/view/2187911"), Some("2187911"));
+    assert_eq!(nyaa_id("https://nyaa.si/view/21x"), None);
 }
 
 fn config_candidates() -> [&'static str; 3] {

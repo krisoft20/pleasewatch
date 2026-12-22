@@ -51,23 +51,10 @@ async fn handle_create(
     }
 
     let stream_id = body.episode_id.as_deref().unwrap_or(&body.media_id);
-    let file_rel = {
-        let db = state.db.lock().await;
-        if let Ok(Some(m)) = db.find_media_by_id(stream_id) {
-            m.file_path
-        } else if let Ok(Some(ep)) = db.find_episode_by_id(stream_id) {
-            ep.file_path
-        } else {
-            None
-        }
+    let full = match video_file(&state, stream_id).await {
+        Ok(p) => p,
+        Err(why) => return err_resp(StatusCode::NOT_FOUND, why),
     };
-    let Some(file_rel) = file_rel else {
-        return err_resp(StatusCode::NOT_FOUND, "media not found");
-    };
-    let full = abs_media_path(&state.media_root, &file_rel);
-    if !full.exists() {
-        return err_resp(StatusCode::NOT_FOUND, "video file missing on disk");
-    }
 
     let sub_path = if let Some(sid) = body.subtitle_id.as_deref() {
         let db = state.db.lock().await;
@@ -354,6 +341,25 @@ async fn handle_embed(
     Html(html).into_response()
 }
 
+/// The video file on disk for a movie or episode id.
+pub(crate) async fn video_file(state: &AppState, stream_id: &str) -> Result<PathBuf, &'static str> {
+    let file_rel = {
+        let db = state.db.lock().await;
+        if let Ok(Some(m)) = db.find_media_by_id(stream_id) {
+            m.file_path
+        } else if let Ok(Some(ep)) = db.find_episode_by_id(stream_id) {
+            ep.file_path
+        } else {
+            None
+        }
+    };
+    let full = abs_media_path(&state.media_root, &file_rel.ok_or("media not found")?);
+    if !full.exists() {
+        return Err("video file missing on disk");
+    }
+    Ok(full)
+}
+
 fn abs_media_path(root: &str, rel: &str) -> PathBuf {
     if std::path::Path::new(rel).is_absolute() {
         PathBuf::from(rel)
@@ -380,6 +386,15 @@ fn public_base(headers: &HeaderMap) -> String {
 }
 
 async fn serve_with_range(path: &std::path::Path, headers: &HeaderMap) -> Response {
+    serve_file(path, headers, "video/mp4").await
+}
+
+/// Serves a file with byte-range support, so media elements can seek in it.
+pub(crate) async fn serve_file(
+    path: &std::path::Path,
+    headers: &HeaderMap,
+    ctype: &str,
+) -> Response {
     use axum::http::HeaderValue;
     use tokio::io::AsyncSeekExt;
 
@@ -388,7 +403,6 @@ async fn serve_with_range(path: &std::path::Path, headers: &HeaderMap) -> Respon
         Err(_) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "stat failed"),
     };
     let size = meta.len();
-    let ctype = "video/mp4";
 
     if let Some(rh) = headers.get(header::RANGE).and_then(|h| h.to_str().ok()) {
         if let Some((start, end)) = parse_range(rh, size) {

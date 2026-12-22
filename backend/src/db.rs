@@ -1,6 +1,7 @@
 use crate::models::{
-    Book, BookContinueItem, BookMark, BookProgress, BookShelfItem, CollectionItem, Download,
-    Episode, Manga, MangaContinueItem, MangaProgress, Media, Share, User,
+    Book, BookContinueItem, BookEditor, BookMark, BookProgress, BookRevision, BookShelfItem,
+    CollectionItem, Download, Episode, Manga, MangaContinueItem, MangaProgress, Media,
+    RevisionChange, Share, User,
 };
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::path::Path;
@@ -22,6 +23,23 @@ pub struct MangaEnrichment<'a> {
     pub anilist_id: Option<i64>,
     pub mal_id: Option<i64>,
     pub links_json: Option<&'a str>,
+}
+
+/// Where the database lives when DATABASE_PATH is not set.
+pub const DEFAULT_DB_PATH: &str = "data/pleasewatch.db";
+
+pub fn db_path() -> std::path::PathBuf {
+    std::env::var("DATABASE_PATH")
+        .unwrap_or_else(|_| DEFAULT_DB_PATH.into())
+        .into()
+}
+
+/// The folder holding the database, for other data files kept beside it.
+pub fn data_dir() -> std::path::PathBuf {
+    db_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
 }
 
 pub struct Database {
@@ -68,6 +86,11 @@ impl Database {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;",
         )?;
         Ok(Self { conn })
+    }
+
+    /// For modules that keep their own tables in this database (see learn).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn migrate(&self) -> Result<()> {
@@ -814,7 +837,291 @@ impl Database {
                 .execute("ALTER TABLE shares ADD COLUMN note TEXT", [])?;
         }
 
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS book_editors (
+                ol_key      TEXT NOT NULL,
+                user_id     TEXT NOT NULL,
+                granted_by  TEXT,
+                granted_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (ol_key, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS book_revisions (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                ol_key        TEXT NOT NULL,
+                user_id       TEXT,
+                kind          TEXT NOT NULL DEFAULT 'edit',
+                chapter_href  TEXT,
+                chapter_title TEXT,
+                snapshot_path TEXT,
+                before_sha    TEXT NOT NULL,
+                after_sha     TEXT NOT NULL,
+                restored_to   INTEGER,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                merged_at     TEXT,
+                merged_by     TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_revisions_key ON book_revisions(ol_key, id);
+
+            CREATE TABLE IF NOT EXISTS book_revision_changes (
+                revision_id   INTEGER NOT NULL,
+                chapter_href  TEXT NOT NULL,
+                chapter_title TEXT,
+                para_index    INTEGER NOT NULL,
+                block         TEXT,
+                old_text      TEXT NOT NULL,
+                new_text      TEXT NOT NULL,
+                old_plain     TEXT NOT NULL,
+                new_plain     TEXT NOT NULL,
+                old_xml       TEXT NOT NULL,
+                new_xml       TEXT NOT NULL,
+                PRIMARY KEY (revision_id, chapter_href, para_index)
+            );",
+        )?;
+
         Ok(())
+    }
+
+    pub fn is_book_editor(&self, ol_key: &str, user_id: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM book_editors e JOIN users u ON u.id = e.user_id
+                 WHERE e.ol_key = ?1 AND e.user_id = ?2 AND u.role IN ('user', 'admin')",
+                params![ol_key, user_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+    }
+
+    pub fn grant_book_editor(&self, ol_key: &str, user_id: &str, by: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO book_editors (ol_key, user_id, granted_by) VALUES (?1, ?2, ?3)",
+            params![ol_key, user_id, by],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn revoke_book_editor(&self, ol_key: &str, user_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM book_editors WHERE ol_key = ?1 AND user_id = ?2",
+            params![ol_key, user_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_book_editors(&self, ol_key: Option<&str>) -> Result<Vec<BookEditor>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.ol_key, b.title, e.user_id, u.username, e.granted_by, g.username, e.granted_at
+             FROM book_editors e
+             LEFT JOIN books b ON b.ol_key = e.ol_key
+             LEFT JOIN users u ON u.id = e.user_id
+             LEFT JOIN users g ON g.id = e.granted_by
+             WHERE ?1 IS NULL OR e.ol_key = ?1
+             ORDER BY e.granted_at DESC",
+        )?;
+        let rows = stmt.query_map(params![ol_key], |r| {
+            Ok(BookEditor {
+                ol_key: r.get(0)?,
+                title: r.get(1)?,
+                user_id: r.get(2)?,
+                username: r.get(3)?,
+                granted_by: r.get(4)?,
+                granted_by_name: r.get(5)?,
+                granted_at: r.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_book_revisions(&self, ol_key: &str) -> Result<Vec<BookRevision>> {
+        let sql = format!("{REVISION_SELECT} WHERE r.ol_key = ?1 ORDER BY r.id DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![ol_key], map_revision)?;
+        rows.collect()
+    }
+
+    pub fn find_book_revision(&self, ol_key: &str, id: i64) -> Result<Option<BookRevision>> {
+        let sql = format!("{REVISION_SELECT} WHERE r.ol_key = ?1 AND r.id = ?2");
+        self.conn
+            .query_row(&sql, params![ol_key, id], map_revision)
+            .optional()
+    }
+
+    pub fn latest_book_revision(&self, ol_key: &str) -> Result<Option<BookRevision>> {
+        let sql = format!("{REVISION_SELECT} WHERE r.ol_key = ?1 ORDER BY r.id DESC LIMIT 1");
+        self.conn
+            .query_row(&sql, params![ol_key], map_revision)
+            .optional()
+    }
+
+    pub fn book_revision_changes(&self, revision_id: i64) -> Result<Vec<RevisionChange>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chapter_href, chapter_title, para_index, block, old_text, new_text,
+                    old_plain, new_plain, old_xml, new_xml
+             FROM book_revision_changes WHERE revision_id = ?1
+             ORDER BY chapter_href, para_index",
+        )?;
+        let rows = stmt.query_map(params![revision_id], map_change)?;
+        rows.collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_book_revision(
+        &self,
+        ol_key: &str,
+        user_id: &str,
+        kind: &str,
+        chapter: Option<(&str, &str)>,
+        snapshot_path: &str,
+        before_sha: &str,
+        after_sha: &str,
+        restored_to: Option<i64>,
+        now: &str,
+        changes: &[RevisionChange],
+    ) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO book_revisions
+                (ol_key, user_id, kind, chapter_href, chapter_title, snapshot_path,
+                 before_sha, after_sha, restored_to, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![
+                ol_key,
+                user_id,
+                kind,
+                chapter.map(|c| c.0),
+                chapter.map(|c| c.1),
+                snapshot_path,
+                before_sha,
+                after_sha,
+                restored_to,
+                now
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        for c in changes {
+            insert_change(&tx, id, c)?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Fold more edits into an open revision. Keeps the first old text of each
+    /// paragraph and drops paragraphs that ended up unchanged.
+    pub fn extend_book_revision(
+        &self,
+        id: i64,
+        after_sha: &str,
+        now: &str,
+        changes: &[RevisionChange],
+    ) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        for c in changes {
+            let n = tx.execute(
+                "UPDATE book_revision_changes
+                 SET new_text = ?4, new_plain = ?5, new_xml = ?6
+                 WHERE revision_id = ?1 AND chapter_href = ?2 AND para_index = ?3",
+                params![
+                    id,
+                    c.chapter_href,
+                    c.para_index,
+                    c.new_text,
+                    c.new_plain,
+                    c.new_xml
+                ],
+            )?;
+            if n == 0 {
+                insert_change(&tx, id, c)?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM book_revision_changes WHERE revision_id = ?1 AND old_xml = new_xml",
+            params![id],
+        )?;
+        tx.execute(
+            "UPDATE book_revisions SET after_sha = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, after_sha, now],
+        )?;
+        let left: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM book_revision_changes WHERE revision_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(left as usize)
+    }
+
+    pub fn delete_book_revision(&self, id: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM book_revision_changes WHERE revision_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM book_revisions WHERE id = ?1", params![id])?;
+        tx.commit()
+    }
+
+    pub fn count_unmerged_book_edits(&self, ol_key: &str) -> Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM book_revisions r
+             WHERE r.ol_key = ?1 AND r.merged_at IS NULL
+               AND EXISTS (SELECT 1 FROM book_revision_changes c WHERE c.revision_id = r.id)",
+            params![ol_key],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn list_book_edits(
+        &self,
+        ol_key: &str,
+        since: Option<&str>,
+        unmerged_only: bool,
+    ) -> Result<Vec<(BookRevision, RevisionChange)>> {
+        let sql = format!(
+            "SELECT {REVISION_COLS}, c.chapter_href, c.chapter_title, c.para_index, c.block,
+                    c.old_text, c.new_text, c.old_plain, c.new_plain, c.old_xml, c.new_xml
+             FROM book_revisions r
+             LEFT JOIN users u ON u.id = r.user_id
+             JOIN book_revision_changes c ON c.revision_id = r.id
+             WHERE r.ol_key = ?1 AND (?2 IS NULL OR r.updated_at > ?2)
+               AND (?3 = 0 OR r.merged_at IS NULL)
+             ORDER BY r.id, c.chapter_href, c.para_index"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![ol_key, since, unmerged_only as i64], |r| {
+            Ok((map_revision(r)?, map_change_at(r, 15)?))
+        })?;
+        rows.collect()
+    }
+
+    pub fn mark_book_edits_merged(
+        &self,
+        ol_key: &str,
+        ids: &[i64],
+        until: Option<&str>,
+        by: &str,
+        now: &str,
+    ) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE book_revisions SET merged_at = ?3, merged_by = ?4
+                 WHERE ol_key = ?1 AND id = ?2 AND merged_at IS NULL",
+                params![ol_key, id, now, by],
+            )?;
+        }
+        if let Some(until) = until {
+            n += tx.execute(
+                "UPDATE book_revisions SET merged_at = ?3, merged_by = ?4
+                 WHERE ol_key = ?1 AND updated_at <= ?2 AND merged_at IS NULL",
+                params![ol_key, until, now, by],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     fn has_column(&self, table: &str, column: &str) -> Result<bool> {
@@ -1105,6 +1412,10 @@ impl Database {
     pub fn delete_user(&self, user_id: &str) -> Result<bool> {
         self.conn
             .execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+        self.conn.execute(
+            "DELETE FROM book_editors WHERE user_id = ?1",
+            params![user_id],
+        )?;
         let n = self
             .conn
             .execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
@@ -3215,6 +3526,79 @@ fn map_manga(row: &rusqlite::Row) -> Result<Manga> {
         last_chapter: row.get(24)?,
         enriched_at: row.get(25)?,
     })
+}
+
+const REVISION_COLS: &str = "r.id, r.ol_key, r.user_id, u.username, r.kind, r.chapter_href,
+    r.chapter_title, r.snapshot_path, r.before_sha, r.after_sha, r.restored_to, r.created_at,
+    r.updated_at, r.merged_at, r.merged_by";
+
+const REVISION_SELECT: &str = "SELECT r.id, r.ol_key, r.user_id, u.username, r.kind,
+    r.chapter_href, r.chapter_title, r.snapshot_path, r.before_sha, r.after_sha, r.restored_to,
+    r.created_at, r.updated_at, r.merged_at, r.merged_by,
+    (SELECT COUNT(*) FROM book_revision_changes c WHERE c.revision_id = r.id)
+    FROM book_revisions r LEFT JOIN users u ON u.id = r.user_id";
+
+fn map_revision(row: &rusqlite::Row) -> Result<BookRevision> {
+    Ok(BookRevision {
+        id: row.get(0)?,
+        ol_key: row.get(1)?,
+        user_id: row.get(2)?,
+        username: row.get(3)?,
+        kind: row.get(4)?,
+        chapter_href: row.get(5)?,
+        chapter_title: row.get(6)?,
+        snapshot_path: row.get(7)?,
+        before_sha: row.get(8)?,
+        after_sha: row.get(9)?,
+        restored_to: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        merged_at: row.get(13)?,
+        merged_by: row.get(14)?,
+        changes: row.get::<_, Option<i64>>(15).ok().flatten().unwrap_or(0),
+    })
+}
+
+fn map_change(row: &rusqlite::Row) -> Result<RevisionChange> {
+    map_change_at(row, 0)
+}
+
+fn map_change_at(row: &rusqlite::Row, o: usize) -> Result<RevisionChange> {
+    Ok(RevisionChange {
+        chapter_href: row.get(o)?,
+        chapter_title: row.get(o + 1)?,
+        para_index: row.get(o + 2)?,
+        block: row.get(o + 3)?,
+        old_text: row.get(o + 4)?,
+        new_text: row.get(o + 5)?,
+        old_plain: row.get(o + 6)?,
+        new_plain: row.get(o + 7)?,
+        old_xml: row.get(o + 8)?,
+        new_xml: row.get(o + 9)?,
+    })
+}
+
+fn insert_change(conn: &Connection, revision_id: i64, c: &RevisionChange) -> Result<()> {
+    conn.execute(
+        "INSERT INTO book_revision_changes
+            (revision_id, chapter_href, chapter_title, para_index, block, old_text, new_text,
+             old_plain, new_plain, old_xml, new_xml)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            revision_id,
+            c.chapter_href,
+            c.chapter_title,
+            c.para_index,
+            c.block,
+            c.old_text,
+            c.new_text,
+            c.old_plain,
+            c.new_plain,
+            c.old_xml,
+            c.new_xml
+        ],
+    )?;
+    Ok(())
 }
 
 fn map_book(row: &rusqlite::Row) -> Result<Book> {

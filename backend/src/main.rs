@@ -3,12 +3,15 @@ mod align;
 mod anilist;
 mod auth;
 mod bitsearch;
+mod book_edit;
 mod books;
 mod clips;
 mod collection;
 mod crypto;
 mod db;
 mod downloads;
+mod edit_export;
+mod epub_edit;
 mod espn;
 mod ext;
 mod ffmpeg;
@@ -16,6 +19,7 @@ mod intro;
 mod jackett;
 mod jackett_proxy;
 mod lang;
+mod learn;
 mod live;
 mod livetv;
 mod log_buf;
@@ -120,9 +124,14 @@ fn rotate_omdb(keys: Vec<String>) -> Vec<String> {
 
 #[tokio::main]
 async fn main() {
-    let db_path = std::env::var("DATABASE_PATH").unwrap_or("data/pleasewatch.db".into());
-    let database = db::Database::open(db_path).expect("failed to open database");
+    if std::env::args().nth(1).as_deref() == Some("book-edit-check") {
+        let path = std::env::args().nth(2).unwrap_or_default();
+        std::process::exit(book_edit::check_file(std::path::Path::new(&path)));
+    }
+
+    let database = db::Database::open(db::db_path()).expect("failed to open database");
     database.migrate().expect("failed to run migrations");
+    learn::migrate(database.conn()).expect("failed to run learn migrations");
 
     let media_root = std::env::var("MEDIA_ROOT").unwrap_or_else(|_| "media".to_string());
 
@@ -236,6 +245,7 @@ async fn main() {
     live::spawn_refresher();
     tv::spawn_refresher();
     align::spawn_warmup();
+    learn::dict::spawn_build();
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -255,11 +265,13 @@ async fn main() {
         .merge(live::routes(state.clone()))
         .merge(tv::routes(state.clone()))
         .merge(align::routes(state.clone()))
+        .merge(learn::routes(state.clone()))
         .merge(stream::routes(state.clone()))
         .merge(subs::routes(state.clone()))
         .merge(watch::routes(state.clone()))
         .merge(manga::routes(state.clone()))
         .merge(books::routes(state.clone()))
+        .merge(book_edit::routes(state.clone()))
         .merge(collection::routes(state.clone()))
         .merge(shares::routes(state.clone()))
         .merge(clips::routes(state.clone()))

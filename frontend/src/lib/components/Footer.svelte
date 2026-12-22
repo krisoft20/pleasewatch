@@ -1,7 +1,7 @@
 <script lang="ts">
     import { page } from '$app/state';
 
-    const HIDDEN = ['/login', '/register', '/onboarding', '/watch', '/party', '/read', '/admin'];
+    const HIDDEN = ['/login', '/register', '/onboarding', '/watch', '/party', '/read', '/admin', '/edit-book'];
     const hidden = $derived(HIDDEN.some((path) => page.url.pathname.startsWith(path)));
 </script>
 

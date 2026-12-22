@@ -42,11 +42,7 @@ pub fn lang_key(code: &str) -> Option<&'static str> {
 }
 
 fn dir() -> PathBuf {
-    let db = std::env::var("DATABASE_PATH").unwrap_or("data/pleasewatch.db".into());
-    PathBuf::from(db)
-        .parent()
-        .map(|p| p.join("align"))
-        .unwrap_or_else(|| "align".into())
+    crate::db::data_dir().join("align")
 }
 
 pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {

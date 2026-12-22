@@ -378,6 +378,90 @@ export type TmdbEpisode = {
     vote_average: number | null;
 };
 
+export type WordStatus = 'new' | 'learning' | 'known' | 'ignored';
+
+export interface LearnStatus {
+    dictionary: 'building' | 'ready' | 'failed';
+    langs: string[];
+    attribution: string;
+}
+
+export interface LearnSense {
+    definition: string;
+    translations: string[];
+}
+
+export interface LearnMeaning {
+    lemma: string;
+    pos: string;
+    tags: string[];
+    ipa: string | null;
+    article: string | null;
+    plural: string | null;
+    form_tags: string[][];
+    glosses: string[];
+    senses: LearnSense[];
+}
+
+export interface LearnPart {
+    /** the part as written inside the word */
+    text: string;
+    lemma: string;
+    gloss: string | null;
+}
+
+export interface LearnCompound {
+    lemma: string;
+    article: string | null;
+    plural: string | null;
+    parts: LearnPart[];
+}
+
+export interface LearnLookup {
+    word: string;
+    /** what a short form stands for: "geht's" is "geht es" */
+    expanded: string | null;
+    /** the word looked up in place of a short form ("geht" for "geht's") */
+    base: string | null;
+    /** a word with no entry of its own, explained by its parts */
+    compound: LearnCompound | null;
+    meanings: LearnMeaning[];
+}
+
+export interface LearnCard {
+    id: string;
+    lang: string;
+    lemma: string;
+    headword: string | null;
+    word: string;
+    sentence: string;
+    translation: string | null;
+    meaning: string | null;
+    media_id: string | null;
+    episode_id: string | null;
+    start: number | null;
+    has_audio: boolean;
+    has_image: boolean;
+    due: string;
+    reps: number;
+    /** seconds until due again after each answer: again, hard, good, easy */
+    intervals: [number, number, number, number];
+}
+
+export interface NewLearnCard {
+    lang: string;
+    lemma: string;
+    headword: string | null;
+    word: string;
+    sentence: string;
+    translation: string | null;
+    meaning: string | null;
+    media_id: string | null;
+    episode_id: string | null;
+    start: number | null;
+    end: number | null;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const res = await fetch(path, {
         credentials: 'include',
@@ -397,9 +481,25 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
     if (!res.ok) {
         const msg = typeof body === 'string' ? body : (body?.error ?? res.statusText);
-        throw new Error(msg);
+        throw new HttpError(msg, res.status, body);
     }
     return body as T;
+}
+
+export class HttpError extends Error {
+    status: number;
+    body: any;
+    constructor(message: string, status: number, body: any) {
+        super(message);
+        this.status = status;
+        this.body = body;
+    }
+}
+
+/** Number of unmerged edits when a file replacement was refused for that reason. */
+export function unmergedEdits(e: unknown): number {
+    if (e instanceof HttpError && e.status === 409 && typeof e.body?.unmerged === 'number') return e.body.unmerged;
+    return 0;
 }
 
 function stub(reason: string) {
@@ -582,11 +682,112 @@ export type BookContinueItem = {
     pages: number | null;
 };
 
+export type EditSeg = {
+    t: string;
+    i?: boolean;
+    b?: boolean;
+    m?: boolean;
+    br?: boolean;
+    x?: string;
+    ro?: boolean;
+};
+
+export type EditBlock = {
+    i: number;
+    tag: string;
+    kind: 'rich' | 'runs';
+    fx: { i: boolean; b: boolean; m: boolean; pre: boolean };
+    segs: EditSeg[];
+    sep?: boolean;
+};
+
+export type EditChapterRow = {
+    href: string;
+    title: string;
+    words: number;
+    paragraphs: number;
+    editable: boolean;
+    reason?: string;
+};
+
+export type EditOutline = {
+    ol_key: string;
+    title: string;
+    file_version: string;
+    is_admin: boolean;
+    unmerged: number | null;
+    chapters: EditChapterRow[];
+};
+
+export type EditChapter = {
+    href: string;
+    title: string;
+    hash: string;
+    words: number;
+    blocks: EditBlock[];
+};
+
+export type EditSaveResult = {
+    hash: string;
+    revision: number | null;
+    changed: number;
+    words?: number;
+    saved_at: string;
+    blocks?: EditBlock[] | null;
+};
+
+export type BookRevision = {
+    id: number;
+    ol_key: string;
+    user_id: string | null;
+    username: string | null;
+    kind: 'edit' | 'restore' | 'restore_before';
+    chapter_href: string | null;
+    chapter_title: string | null;
+    restored_to: number | null;
+    created_at: string;
+    updated_at: string;
+    merged_at: string | null;
+    merged_by: string | null;
+    changes: number;
+};
+
+export type RevisionRow = {
+    revision: BookRevision;
+    current: boolean;
+    restorable: boolean;
+    restorable_before: boolean;
+};
+
+export type RevisionChange = {
+    chapter_href: string;
+    chapter_title: string | null;
+    para_index: number;
+    block: string | null;
+    old_text: string;
+    new_text: string;
+    old_plain: string;
+    new_plain: string;
+};
+
+export type BookEditor = {
+    ol_key: string;
+    title: string | null;
+    user_id: string;
+    username: string | null;
+    granted_by: string | null;
+    granted_by_name: string | null;
+    granted_at: string;
+};
+
 export type BookDetail = {
     book: Book;
     in_library: boolean;
     progress: BookProgress | null;
     file_size: number | null;
+    file_version?: string | null;
+    can_edit?: boolean;
+    unmerged_edits?: number | null;
     shelf: string | null;
     author_keys?: string[];
 };
@@ -977,8 +1178,8 @@ export const api = {
 
     bookTorrents: (ol_key: string) => request<TorrentOption[]>(`/api/books/${ol_key}/torrents`),
 
-    bookTorrentAdd: (ol_key: string, body: { magnet: string; title?: string }) =>
-        request<{ ok: boolean; hash: string }>(`/api/books/${ol_key}/torrent-add`, {
+    bookTorrentAdd: (ol_key: string, body: { magnet: string; title?: string }, force = false) =>
+        request<{ ok: boolean; hash: string }>(`/api/books/${ol_key}/torrent-add${force ? '?force=1' : ''}`, {
             method: 'POST',
             body: JSON.stringify(body)
         }),
@@ -993,23 +1194,77 @@ export const api = {
 
     bookSources: (ol_key: string) => request<BookSource[]>(`/api/books/${ol_key}/sources`),
 
-    bookFetch: (ol_key: string, md5: string, ext: string) =>
-        request<{ ok: boolean; size: number; ext: string }>(`/api/books/${ol_key}/fetch`, {
+    bookFetch: (ol_key: string, md5: string, ext: string, force = false) =>
+        request<{ ok: boolean; size: number; ext: string }>(`/api/books/${ol_key}/fetch${force ? '?force=1' : ''}`, {
             method: 'POST',
             body: JSON.stringify({ md5, ext })
         }),
 
-    bookUpload: async (ol_key: string, file: File): Promise<{ ok: boolean; size: number; ext: string }> => {
+    bookUpload: async (
+        ol_key: string,
+        file: File,
+        force = false
+    ): Promise<{ ok: boolean; size: number; ext: string }> => {
         const fd = new FormData();
         fd.append('file', file);
-        const res = await fetch(`/api/books/${ol_key}/upload`, {
+        const res = await fetch(`/api/books/${ol_key}/upload${force ? '?force=1' : ''}`, {
             method: 'POST',
             credentials: 'include',
             body: fd
         });
-        if (!res.ok) throw new Error(`upload failed (${res.status})`);
+        if (!res.ok) {
+            const body = await res.json().catch(() => null);
+            throw new HttpError(body?.error ?? `upload failed (${res.status})`, res.status, body);
+        }
         return res.json();
     },
+
+    bookEditOutline: (ol_key: string) => request<EditOutline>(`/api/books/${ol_key}/edit`),
+
+    bookEditChapter: (ol_key: string, href: string) =>
+        request<EditChapter>(`/api/books/${ol_key}/edit/chapter?href=${encodeURIComponent(href)}`),
+
+    bookEditSave: (
+        ol_key: string,
+        body: {
+            href: string;
+            base: string;
+            paras?: { i: number; segs: EditSeg[] }[];
+            doc?: { src: number | null; tpl: number | null; segs: EditSeg[]; sep: boolean }[];
+        }
+    ) =>
+        request<EditSaveResult>(`/api/books/${ol_key}/edit/chapter`, {
+            method: 'POST',
+            body: JSON.stringify(body)
+        }),
+
+    bookRevisions: (ol_key: string) => request<RevisionRow[]>(`/api/books/${ol_key}/revisions`),
+
+    bookRevision: (ol_key: string, id: number) =>
+        request<{ revision: BookRevision; changes: RevisionChange[] }>(`/api/books/${ol_key}/revisions/${id}`),
+
+    bookRevisionRestore: (ol_key: string, id: number, before = false) =>
+        request<{ revision: number }>(`/api/books/${ol_key}/revisions/${id}/restore`, {
+            method: 'POST',
+            body: JSON.stringify({ before })
+        }),
+
+    bookEditsMerged: (ol_key: string, body: { ids?: number[]; until?: string }) =>
+        request<{ marked: number; unmerged: number }>(`/api/books/${ol_key}/edits/merged`, {
+            method: 'POST',
+            body: JSON.stringify(body)
+        }),
+
+    bookEditors: (ol_key: string) => request<BookEditor[]>(`/api/books/${ol_key}/editors`),
+
+    bookEditorGrant: (ol_key: string, user_id: string) =>
+        request<BookEditor[]>(`/api/books/${ol_key}/editors`, {
+            method: 'POST',
+            body: JSON.stringify({ user_id })
+        }),
+
+    bookEditorRevoke: (ol_key: string, user_id: string) =>
+        request<BookEditor[]>(`/api/books/${ol_key}/editors/${encodeURIComponent(user_id)}`, { method: 'DELETE' }),
 
     shares: () => request<{ items: Share[]; unread: number }>('/api/shares'),
 
@@ -1234,6 +1489,50 @@ export const api = {
             method: 'POST',
             body: JSON.stringify({ a_lang, b_lang, a, b })
         }),
+
+    learnStatus: () => request<LearnStatus>('/api/learn/status'),
+
+    learnLookup: (lang: string, word: string, gloss: string) =>
+        request<LearnLookup>(
+            '/api/learn/lookup?' + new URLSearchParams({ lang, word, gloss }).toString()
+        ),
+
+    learnAnalyze: (lang: string, words: string[]) =>
+        request<{ lemmas: Record<string, string> }>('/api/learn/analyze', {
+            method: 'POST',
+            body: JSON.stringify({ lang, words })
+        }),
+
+    learnWords: (lang: string) =>
+        request<{ lemma: string; status: WordStatus }[]>(
+            '/api/learn/words?' + new URLSearchParams({ lang }).toString()
+        ),
+
+    learnSetWord: (lang: string, lemma: string, status: WordStatus) =>
+        request<void>('/api/learn/words', {
+            method: 'PUT',
+            body: JSON.stringify({ lang, lemma, status })
+        }),
+
+    learnCards: (lang: string, due: boolean) =>
+        request<LearnCard[]>(
+            '/api/learn/cards?' + new URLSearchParams({ lang, due: String(due) }).toString()
+        ),
+
+    learnAddCard: (card: NewLearnCard) =>
+        request<{ id: string }>('/api/learn/cards', { method: 'POST', body: JSON.stringify(card) }),
+
+    learnDeleteCard: (id: string) =>
+        request<void>('/api/learn/cards/' + encodeURIComponent(id), { method: 'DELETE' }),
+
+    learnReview: (id: string, rating: 1 | 2 | 3 | 4) =>
+        request<{ due: string }>('/api/learn/cards/' + encodeURIComponent(id) + '/review', {
+            method: 'POST',
+            body: JSON.stringify({ rating })
+        }),
+
+    learnCardAudioUrl: (id: string) => '/api/learn/cards/' + encodeURIComponent(id) + '/audio',
+    learnCardImageUrl: (id: string) => '/api/learn/cards/' + encodeURIComponent(id) + '/image',
 
     tvChannels: () => request<TvChannels>('/api/tv/channels'),
 

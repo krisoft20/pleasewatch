@@ -297,7 +297,9 @@
     }
 
     async function loadLocations() {
-        const key = `pw-book-locs-${olKey}`;
+        // keyed by file version so an edited book gets fresh page positions
+        const prefix = `pw-book-locs-${olKey}`;
+        const key = detail?.file_version ? `${prefix}-${detail.file_version}` : prefix;
         try {
             const cached = localStorage.getItem(key);
             if (cached) {
@@ -305,6 +307,9 @@
             } else {
                 await book.locations.generate(1000);
                 try {
+                    for (const k of Object.keys(localStorage)) {
+                        if ((k === prefix || k.startsWith(`${prefix}-`)) && k !== key) localStorage.removeItem(k);
+                    }
                     localStorage.setItem(key, book.locations.save());
                 } catch {}
             }

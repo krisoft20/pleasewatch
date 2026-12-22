@@ -1312,9 +1312,11 @@ dependencies = [
  "axum-extra",
  "bytes",
  "chrono",
+ "flate2",
  "libc",
  "rand",
  "reqwest",
+ "rs-fsrs",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1562,6 +1564,17 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rs-fsrs"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65a7e7d53c16e720833aa109509f46d4d6cc0c4c820f95b865df72c6118e9124"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,12 +1,20 @@
 <script lang="ts">
     import '../app.css';
     import { onMount } from 'svelte';
-    import { goto } from '$app/navigation';
+    import { beforeNavigate, goto } from '$app/navigation';
+    import { updated } from '$app/state';
     import BottomBar from '#lib/components/BottomBar.svelte';
     import Footer from '#lib/components/Footer.svelte';
     import PwaInstallBanner from '#lib/components/PwaInstallBanner.svelte';
 
     let { children } = $props();
+
+    // After a deploy, the open app still runs the old code: pages it has already visited
+    // reuse their scripts from memory. Once SvelteKit sees a new version (it checks when the
+    // tab comes back into view), make the next navigation a full page load.
+    beforeNavigate(({ willUnload, to }) => {
+        if (updated.current && !willUnload && to?.url) location.href = to.url.href;
+    });
 
     function isTyping(t: EventTarget | null): boolean {
         if (!(t instanceof HTMLElement)) return false;

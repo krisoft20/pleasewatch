@@ -2,8 +2,10 @@
     import { fly, fade } from 'svelte/transition';
     import { cubicOut } from 'svelte/easing';
     import type { MediaSubtitle, SubSearchResult } from '#lib/types.ts';
-    import { t } from '#lib/i18n.ts';
+    import { t, lang as uiLang } from '#lib/i18n.ts';
+    import { learn } from '#lib/learn.svelte.ts';
     import Icon from '../Icon.svelte';
+    import ToggleRow from './ToggleRow.svelte';
     import LangPicker from './LangPicker.svelte';
 
     type AudioTrack = { id: string; label: string; language: string; codec?: string };
@@ -61,7 +63,13 @@
         onDownload,
         onAiTranslate,
         onUpload,
-        onOpenFile
+        onOpenFile,
+        learnAvailable = false,
+        learnReady = false,
+        learnMode = false,
+        learnAutoPause = false,
+        onLearnMode = () => {},
+        onLearnAutoPause = () => {}
     }: {
         isMobile: boolean;
         audioTracks: AudioTrack[];
@@ -96,7 +104,21 @@
         onAiTranslate: () => void;
         onUpload: () => void;
         onOpenFile: () => void;
+        /** a subtitle track is in a language that can be learned */
+        learnAvailable?: boolean;
+        /** the selected main track is in such a language */
+        learnReady?: boolean;
+        learnMode?: boolean;
+        learnAutoPause?: boolean;
+        onLearnMode?: (on: boolean) => void;
+        onLearnAutoPause?: (on: boolean) => void;
     } = $props();
+
+    /** names of the languages that can be learned, in the interface language */
+    const learnLangNames = $derived.by(() => {
+        const names = new Intl.DisplayNames([$uiLang.toLowerCase()], { type: 'language' });
+        return (learn.status?.langs ?? []).map((c) => names.of(c) ?? c).join(', ');
+    });
 
     function langRank(lang: string | null | undefined): number {
         const raw = (lang ?? '').toLowerCase().trim();
@@ -513,8 +535,41 @@
     {/if}
 {/snippet}
 
+{#snippet learnSection(compact: boolean)}
+    {#if learnAvailable}
+        <div class="{compact ? 'px-4 pt-1 pb-2' : 'px-4 pb-1'} border-b border-white/[0.06] mb-1">
+            <ToggleRow
+                icon="screen-text"
+                label={$t('learn.mode')}
+                desc={learnReady ? $t('learn.mode_desc') : $t('learn.pick_track', { langs: learnLangNames })}
+                value={learnMode}
+                onChange={() => onLearnMode(!learnMode)}
+                {compact}
+            />
+            {#if learnMode && !learnReady && compact}
+                <p class="text-[10.5px] text-gray-500 -mt-1 pb-1">{$t('learn.pick_track', { langs: learnLangNames })}</p>
+            {/if}
+            {#if learnMode && learnReady}
+                <ToggleRow
+                    icon="pause"
+                    label={$t('learn.auto_pause')}
+                    desc={$t('learn.auto_pause_desc')}
+                    value={learnAutoPause}
+                    onChange={() => onLearnAutoPause(!learnAutoPause)}
+                    {compact}
+                />
+                <div class="flex items-center justify-between gap-2 {compact ? 'pb-1' : 'pb-2'}">
+                    {#if !isMobile}<span class="text-[10.5px] text-gray-500">{$t('learn.keys')}</span>{/if}
+                    <a href="/learn" class="text-[11.5px] text-primary-400 hover:text-primary-300 ml-auto">{$t('learn.review_link')}</a>
+                </div>
+            {/if}
+        </div>
+    {/if}
+{/snippet}
+
 {#snippet mobileSubtitleList()}
     {@render mobileAudioList()}
+    {@render learnSection(false)}
     <button
         onclick={() => onSelectSubtitle(-1)}
         class="w-full flex items-center justify-between px-4 py-3 rounded-2xl transition-all {selectedSubIndex === -1
@@ -586,6 +641,7 @@
 
 {#snippet desktopSubtitleList()}
     {@render desktopAudioList()}
+    {@render learnSection(true)}
     <button
         onclick={() => onSelectSubtitle(-1)}
         class="w-full flex items-center gap-3 px-4 py-2 text-[12px] transition-all {selectedSubIndex === -1
