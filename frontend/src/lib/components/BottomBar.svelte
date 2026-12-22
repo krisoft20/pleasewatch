@@ -91,11 +91,11 @@
 
 <nav class="pw-bb">
     <button class="pw-bb-item" class:is-on={sheet === 'cat'} onclick={() => toggle('cat')}>
-        <Icon name="grid" class="w-[22px] h-[22px]" solid />
+        <Icon name="grid" class="pw-bb-icon" solid />
         <span>{t(`cat.${category.current}`)}</span>
     </button>
     <button class="pw-bb-item" class:is-on={sheet === 'search'} onclick={() => toggle('search')}>
-        <Icon name="search" class="w-[22px] h-[22px]" solid />
+        <Icon name="search" class="pw-bb-icon" solid />
         <span>{t('nav.search')}</span>
     </button>
     <button
@@ -105,7 +105,7 @@
         onclick={() => toggle('inbox')}
     >
         <span class="pw-bb-bell">
-            <Icon name="bell" class="w-[22px] h-[22px]" solid />
+            <Icon name="bell" class="pw-bb-icon" solid />
             {#if inbox.unread > 0}
                 <span class="pw-avatar-dot">{inbox.unread > 9 ? '9+' : inbox.unread}</span>
             {/if}
@@ -113,7 +113,7 @@
         <span>{t('inbox.tab')}</span>
     </button>
     <button class="pw-bb-item" class:is-on={sheet === 'me'} onclick={() => toggle('me')}>
-        <span class="pw-bb-ava">{initial}</span>
+        <span class="pw-bb-icon pw-bb-ava">{initial}</span>
         <span>{t('nav.profile')}</span>
     </button>
 </nav>
@@ -317,6 +317,10 @@
         font-size: 11.5px;
         font-weight: 500;
     }
+    .pw-bb-item :global(.pw-bb-icon) {
+        width: 22px;
+        height: 22px;
+    }
     .pw-bb-item.is-on {
         color: var(--pw-active-fg);
     }
@@ -329,14 +333,16 @@
         right: -9px;
     }
     .pw-bb-ava {
-        width: 19px;
-        height: 19px;
+        /* disc 1px inside the box, like the drawn icons */
+        border: 1px solid transparent;
+        background-clip: padding-box;
         border-radius: 999px;
-        background: var(--pw-accent);
+        background-color: var(--pw-accent);
         display: grid;
         place-items: center;
-        font-size: 9.5px;
+        font-size: 11px;
         font-weight: 600;
+        line-height: 1;
         color: var(--pw-on-accent);
     }
     .pw-bb-scrim {
