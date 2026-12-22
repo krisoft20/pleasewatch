@@ -19,6 +19,7 @@
         "build": "vite build",
         "preview": "vite preview",
         "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+        "icons": "node scripts/icons.mjs",
         "format": "prettier --write .",
         "format:check": "prettier --check ."
     },
