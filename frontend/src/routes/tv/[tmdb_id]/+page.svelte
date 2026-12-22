@@ -25,14 +25,14 @@
     import CollectionControl from '#lib/components/CollectionControl.svelte';
     import TmdbShelf from '#lib/components/TmdbShelf.svelte';
     import ShareButton from '#lib/components/ShareButton.svelte';
-    import EpisodeRow from '#lib/components/EpisodeRow.svelte';
-    import SeasonSummary from '#lib/components/SeasonSummary.svelte';
+    import EpisodeCard from '#lib/components/EpisodeCard.svelte';
     import Icon from '#lib/components/Icon.svelte';
     import TitleHero from '#lib/components/TitleHero.svelte';
     import { downloads, type DownloadUpdate } from '#lib/downloads.svelte.ts';
     import { episodeCode, seasonCode } from '#lib/episodeCode.ts';
     import { episodeName } from '#lib/episodeName.ts';
-    import { episodeTone, type EpisodeState } from '#lib/episodeTone.ts';
+    import { byEpisode, toggleWatched } from '#lib/watched.ts';
+    import type { EpisodeState } from '#lib/episodeTone.ts';
     import { i18n, plural, t } from '#lib/i18n.svelte.ts';
     import { titleFacts, titlePages } from '#lib/titlePages.ts';
     import { refresher } from '#lib/refresher.svelte.ts';
@@ -292,42 +292,12 @@
     async function loadWatched() {
         if (!media) return;
         try {
-            const list = await api.listMediaProgress(media.id);
-            const m = new Map<string, WatchProgress>();
-            for (const p of list) {
-                if (p.episode_id) m.set(p.episode_id, p);
-            }
-            watched = m;
+            watched = byEpisode(await api.listMediaProgress(media.id));
         } catch {}
     }
 
-    async function toggleWatched(epId: string, duration: number | null | undefined) {
-        if (!media) return;
-        const cur = watched.get(epId);
-        const next = !cur?.completed;
-        const optimistic = new Map(watched);
-        if (next) {
-            const dur = duration ?? cur?.duration ?? 1;
-            optimistic.set(epId, {
-                id: cur?.id ?? '',
-                user_id: '',
-                media_id: media.id,
-                episode_id: epId,
-                position: dur,
-                duration: dur,
-                completed: true,
-                dismissed: false,
-                updated_at: new Date().toISOString()
-            });
-        } else {
-            optimistic.delete(epId);
-        }
-        watched = optimistic;
-        try {
-            await api.markWatched(media.id, next, epId, duration ?? undefined);
-        } catch {
-            loadWatched();
-        }
+    function markWatched(episode: { id: string; duration: number | null }) {
+        if (media) void toggleWatched(media.id, episode, watched, (changed) => (watched = changed));
     }
 
     /** Nearer dates are written as "in 3 days". */
@@ -809,8 +779,7 @@
                 progress,
                 airs,
                 number: displayEpisodeFor(season, ep.episode_number),
-                download: downloadForEpisode(season, ep.episode_number),
-                tone: episodeTone(status, progress?.completed === true, !!airs)
+                download: downloadForEpisode(season, ep.episode_number)
             };
         })
     );
@@ -991,10 +960,9 @@
                     {/if}
 
                     {#key activeSeason}
-                        <SeasonSummary tones={rows.map((row) => row.tone)} />
                         <div class="pw-episodes">
                             {#each rows as { ep, stored, fraction, status, progress, airs, number, download }, i (ep.episode_number)}
-                                <EpisodeRow
+                                <EpisodeCard
                                     {number}
                                     title={episodeName(number, ep.name)}
                                     overview={ep.overview}
@@ -1008,7 +976,7 @@
                                     downloadStats={transferStats(download)}
                                     {airs}
                                     {canManage}
-                                    onWatched={() => stored && toggleWatched(stored.id, stored.duration)}
+                                    onWatched={() => stored && markWatched(stored)}
                                     onRemove={() => stored && removeEpisodeFile(stored.id)}
                                     onCancel={() => cancelActiveDownload(download?.download_id)}
                                     index={i}
@@ -1022,7 +990,7 @@
                         <h2 class="pw-ep-extra">{t('media.extra_files')}</h2>
                         <div class="pw-episodes">
                             {#each orphanEps as ep (ep.id)}
-                                <EpisodeRow
+                                <EpisodeCard
                                     number={ep.episode}
                                     title={ep.source_name ?? episodeCode(ep.season, ep.episode)}
                                     duration={ep.duration}
@@ -1031,7 +999,7 @@
                                     progress={watched.get(ep.id)}
                                     next={ep.id === resume?.episode.id}
                                     {canManage}
-                                    onWatched={() => toggleWatched(ep.id, ep.duration)}
+                                    onWatched={() => markWatched(ep)}
                                     onRemove={() => removeEpisodeFile(ep.id)}
                                 />
                             {/each}

@@ -4,9 +4,19 @@
  * Each entry holds the soft fill (empty for solid and plain icons) and the outline, drawn in a 256 x 256 box.
  * Icons of menus and bars have a third drawing, the filled one.
  */
-export const PHOSPHOR_BOX = 256;
+const PHOSPHOR_BOX = '0 0 256 256';
 
 export const PHOSPHOR = {
+    // headphones
+    headphones: [
+        'M80,144v40a16,16,0,0,1-16,16H48a16,16,0,0,1-16-16V128H64A16,16,0,0,1,80,144Zm112-16a16,16,0,0,0-16,16v40a16,16,0,0,0,16,16h16a16,16,0,0,0,16-16V128Z',
+        'M201.89,54.66A104.08,104.08,0,0,0,24,128v56a24,24,0,0,0,24,24H64a24,24,0,0,0,24-24V144a24,24,0,0,0-24-24H40.36A88,88,0,0,1,128,40h.67a87.71,87.71,0,0,1,87,80H192a24,24,0,0,0-24,24v40a24,24,0,0,0,24,24h16a24,24,0,0,0,24-24V128A103.41,103.41,0,0,0,201.89,54.66ZM64,136a8,8,0,0,1,8,8v40a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V136Zm152,48a8,8,0,0,1-8,8H192a8,8,0,0,1-8-8V144a8,8,0,0,1,8-8h24Z'
+    ],
+    // skip-forward
+    'next-episode': [
+        'M196.3,134.65,68.19,214.77A8,8,0,0,1,56,208.12V47.88a8,8,0,0,1,12.19-6.65L196.3,121.35A7.83,7.83,0,0,1,196.3,134.65Z',
+        'M200,32a8,8,0,0,0-8,8v69.23L72.43,34.45A15.95,15.95,0,0,0,48,47.88V208.12a16,16,0,0,0,24.43,13.43L192,146.77V216a8,8,0,0,0,16,0V40A8,8,0,0,0,200,32ZM64,207.93V48.05l127.84,80Z'
+    ],
     // skip-forward
     'next-track': [
         '',
@@ -523,3 +533,71 @@ export const PHOSPHOR = {
         'M108,60A16,16,0,1,1,92,44,16,16,0,0,1,108,60Zm56,16a16,16,0,1,0-16-16A16,16,0,0,0,164,76ZM92,112a16,16,0,1,0,16,16A16,16,0,0,0,92,112Zm72,0a16,16,0,1,0,16,16A16,16,0,0,0,164,112ZM92,180a16,16,0,1,0,16,16A16,16,0,0,0,92,180Zm72,0a16,16,0,1,0,16,16A16,16,0,0,0,164,180Z'
     ]
 } as const;
+
+/** Part of the box shown for icons drawn off centre or wider than the rest, so all of them line up. */
+const PHOSPHOR_VIEW: Partial<Record<keyof typeof PHOSPHOR, string>> = {
+    headphones: '0 -12 256 256',
+    'skip-fast': '12 -5 265 265',
+    subs: '-4 -4 265 265',
+    episodes: '12 4 256 256',
+    cloud: '-14 -14 284 284',
+    send: '8 -4 265 265',
+    palette: '0 -4 256 256',
+    paragraph: '-4 0 256 256',
+    'line-break': '-8 0 256 256',
+    bold: '12 -4 256 256',
+    more: '-4 -4 265 265',
+    undo: '0 -8 256 256',
+    redo: '0 -8 256 256',
+    sun: '-14 -14 284 284',
+    moon: '6 -6 256 256',
+    type: '-13 -13 275 275',
+    marker: '-6 -26 284 284',
+    library: '0 -4 256 256',
+    bookmark: '0 4 256 256',
+    film: '-4 -8 256 256',
+    popcorn: '0 -8 256 256',
+    series: '0 8 256 256',
+    anime: '-4 4 256 256',
+    manga: '-4 12 265 265',
+    book: '8 -4 256 256',
+    tv: '0 -12 256 256',
+    star: '-5 -8 265 265',
+    calendar: '0 -8 256 256',
+    download: '0 -8 256 256',
+    upload: '0 -8 256 256',
+    magnet: '-4 4 256 256',
+    share: '-13 -5 266 266',
+    trash: '0 -8 256 256',
+    trophy: '-14 -6 284 284',
+    refresh: '8 0 256 256',
+    gear: '-5 -5 266 266',
+    'logout-right': '8 0 256 256',
+    users: '-21 -21 298 298',
+    eye: '-14 -14 284 284',
+    'eye-off': '-14 -14 284 284',
+    pencil: '4 -4 256 256',
+    folder: '4 0 265 265',
+    user: '0 -4 256 256',
+    gauge: '-4 -17 265 265',
+    scissors: '4 0 256 256',
+    scroll: '-12 -4 265 265',
+    key: '4 -4 256 256',
+    warning: '-5 -8 265 265',
+    lock: '0 -12 256 256',
+    quotes: '0 4 256 256',
+    timer: '-4 -12 265 265',
+    plug: '-4 -5 265 265',
+    flag: '8 4 256 256',
+    music: '-12 -4 256 256',
+    robot: '0 -12 256 256',
+    translate: '3 -8 265 265',
+    broadcast: '-15 -14 285 285',
+    chart: '0 -4 256 256',
+    history: '-4 0 256 256',
+    link: '-5 -5 266 266',
+    device: '0 8 256 256',
+    phone: '-4 -4 265 265'
+};
+
+export const phosphorView = (name: keyof typeof PHOSPHOR): string => PHOSPHOR_VIEW[name] ?? PHOSPHOR_BOX;

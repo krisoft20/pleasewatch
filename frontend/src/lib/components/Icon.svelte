@@ -1,5 +1,5 @@
 <script lang="ts" module>
-    import { PHOSPHOR, PHOSPHOR_BOX } from '#lib/phosphor.ts';
+    import { PHOSPHOR, phosphorView } from '#lib/phosphor.ts';
 
     type PhosphorName = keyof typeof PHOSPHOR;
     export type IconName =
@@ -102,7 +102,7 @@
 </script>
 
 {#if drawn}
-    <svg class={klass} fill="currentColor" viewBox="0 0 {PHOSPHOR_BOX} {PHOSPHOR_BOX}" aria-hidden="true">
+    <svg class={klass} fill="currentColor" viewBox={phosphorView(name as PhosphorName)} aria-hidden="true">
         {#if drawn[0] && !filled}<path class="pw-ico-soft" d={drawn[0]} />{/if}
         <path d={filled ?? drawn[1]} />
     </svg>

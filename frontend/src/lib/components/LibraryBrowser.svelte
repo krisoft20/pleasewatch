@@ -22,12 +22,15 @@
         progress,
         startWith,
         onRemove,
+        onWatched,
         children
     }: {
         progress: Record<string, number>;
         /** Title shown in the panel before anything is picked. */
         startWith?: string;
         onRemove?: (item: Media) => void;
+        /** Called after an episode is marked in the panel. */
+        onWatched?: () => void;
         children?: Snippet;
     } = $props();
 
@@ -68,6 +71,12 @@
         if (!panel || newTab || item.id === picked?.id) return;
         event.preventDefault();
         pickedId = item.id;
+    }
+
+    /** Marking an episode can change `startWith`, and the panel stays on the same title. */
+    function keepPicked() {
+        pickedId = picked?.id ?? null;
+        onWatched?.();
     }
 
     function move(event: KeyboardEvent) {
@@ -209,7 +218,7 @@
     </div>
 
     {#if panel && picked}
-        <DetailsPanel item={picked} onclose={() => (view.panel = false)} />
+        <DetailsPanel item={picked} onclose={() => (view.panel = false)} onWatched={keepPicked} />
     {/if}
 </div>
 

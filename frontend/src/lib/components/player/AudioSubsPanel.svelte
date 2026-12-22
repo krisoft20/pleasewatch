@@ -193,52 +193,56 @@
 
 {#snippet tracks()}
     {#if audioTracks.length > 1}
-        <h3 class="pw-opt-head">{t('player.audio')}</h3>
-        {#each audioTracks as track, idx (idx)}
-            <PickRow
-                label={trackLabel(track.label, track.language, t('player.audio_n', { n: idx + 1 }))}
-                picked={selectedAudioIndex === idx}
-                onPick={() => onSelectAudio(idx)}
-            />
-        {/each}
-        <h3 class="pw-opt-head">{t('player.subtitles')}</h3>
+        <section class="pw-opt-group" style:--tone="var(--pw-group)">
+            <h3><i><Icon name="headphones" class="w-[18px] h-[18px]" /></i>{t('player.audio')}</h3>
+            {#each audioTracks as track, idx (idx)}
+                <PickRow
+                    label={trackLabel(track.label, track.language, t('player.audio_n', { n: idx + 1 }))}
+                    picked={selectedAudioIndex === idx}
+                    onPick={() => onSelectAudio(idx)}
+                />
+            {/each}
+        </section>
     {/if}
-    <PickRow label={t('player.off')} picked={selectedSubIndex === OFF} onPick={() => onSelectSubtitle(OFF)} />
-    {#each subRows as { sub, idx } (sub.id)}
-        {@const label = trackLabel(sub.label, sub.language, t('player.subtitle_n', { n: idx + 1 }))}
-        <PickRow {label} picked={selectedSubIndex === idx} onPick={() => onSelectSubtitle(idx)}>
-            {#if selectedSubIndex !== idx}
-                <button
-                    class="pw-mini second"
-                    aria-pressed={secondSubIndex === idx}
-                    aria-label={t('player.second_subtitle')}
-                    title={t('player.second_subtitle')}
-                    onclick={() => onSelectSecondSubtitle(idx)}>2</button
-                >
-            {/if}
-            {#if !partyMode}
-                <button
-                    class="pw-mini"
-                    disabled={!!syncing}
-                    aria-label={t('player.sub_sync')}
-                    title={t('player.sub_sync')}
-                    onclick={() => onRunSync(sub.id)}
-                >
-                    <Icon name="sync" class="w-[17px] h-[17px] {syncing === sub.id ? 'animate-spin' : ''}" />
-                </button>
-                <button
-                    class="pw-mini is-danger"
-                    aria-label={t('common.delete')}
-                    title={t('common.delete')}
-                    onclick={() => remove(sub, idx, label)}
-                >
-                    <Icon name="trash" class="w-[17px] h-[17px]" />
-                </button>
-            {/if}
-        </PickRow>
-    {/each}
-    {#if subtitles.length === 0}<p class="pw-opt-note">{t('player.no_subtitles_available')}</p>{/if}
-    {#if syncErr && !partyMode}<p class="pw-opt-note bad" role="alert">{t('player.sub_sync_failed')}</p>{/if}
+    <section class="pw-opt-group" style:--tone="var(--pw-loading)">
+        <h3><i><Icon name="subs" class="w-[18px] h-[18px]" /></i>{t('player.subtitles')}</h3>
+        <PickRow label={t('player.off')} picked={selectedSubIndex === OFF} onPick={() => onSelectSubtitle(OFF)} />
+        {#each subRows as { sub, idx } (sub.id)}
+            {@const label = trackLabel(sub.label, sub.language, t('player.subtitle_n', { n: idx + 1 }))}
+            <PickRow {label} picked={selectedSubIndex === idx} onPick={() => onSelectSubtitle(idx)}>
+                {#if selectedSubIndex !== idx}
+                    <button
+                        class="pw-mini second"
+                        aria-pressed={secondSubIndex === idx}
+                        aria-label={t('player.second_subtitle')}
+                        title={t('player.second_subtitle')}
+                        onclick={() => onSelectSecondSubtitle(idx)}>2</button
+                    >
+                {/if}
+                {#if !partyMode}
+                    <button
+                        class="pw-mini"
+                        disabled={!!syncing}
+                        aria-label={t('player.sub_sync')}
+                        title={t('player.sub_sync')}
+                        onclick={() => onRunSync(sub.id)}
+                    >
+                        <Icon name="sync" class="w-[17px] h-[17px] {syncing === sub.id ? 'animate-spin' : ''}" />
+                    </button>
+                    <button
+                        class="pw-mini is-danger"
+                        aria-label={t('common.delete')}
+                        title={t('common.delete')}
+                        onclick={() => remove(sub, idx, label)}
+                    >
+                        <Icon name="trash" class="w-[17px] h-[17px]" />
+                    </button>
+                {/if}
+            </PickRow>
+        {/each}
+        {#if subtitles.length === 0}<p class="pw-opt-note">{t('player.no_subtitles_available')}</p>{/if}
+        {#if syncErr && !partyMode}<p class="pw-opt-note bad" role="alert">{t('player.sub_sync_failed')}</p>{/if}
+    </section>
     {#if learnAvailable}
         <hr />
         <ToggleRow
@@ -276,7 +280,9 @@
     {:else if subSearchResults.length > 0}
         {#each subSearchResults as result, i (result.url)}
             <button class="pw-opt result" disabled={!!subDownloading} onclick={() => onDownload(result)}>
-                <i class={levelOf(result.score)} title={t('player.sub_match', { n: result.score })}></i>
+                <i class="pw-opt-lead" title={t('player.sub_match', { n: result.score })}
+                    ><i class={levelOf(result.score)}></i></i
+                >
                 <span>
                     <b>{result.release || t('player.sub_no_name')}</b>
                     <small>
@@ -386,17 +392,16 @@
         line-height: 1.35;
         white-space: normal;
     }
-    .result i {
-        flex: none;
+    .pw-opt-lead > i {
         width: 9px;
         height: 9px;
         border-radius: 50%;
         background: var(--pw-fg-faint);
     }
-    .result .good {
+    .pw-opt-lead > .good {
         background: var(--pw-ok);
     }
-    .result .fair {
+    .pw-opt-lead > .fair {
         background: var(--pw-star);
     }
     mark {

@@ -156,7 +156,12 @@
                     {:else if library.items.length === 0}
                         <EmptyState icon="film" title={t('lib.empty.title')} body={t('lib.empty.body')} />
                     {:else}
-                        <LibraryBrowser {progress} startWith={continueItems[0]?.media_id} {onRemove}>
+                        <LibraryBrowser
+                            {progress}
+                            startWith={continueItems[0]?.media_id}
+                            {onRemove}
+                            onWatched={reloadAll}
+                        >
                             <DownloadShelf {user} />
                             <ContinueShelf bind:items={continueItems} />
                         </LibraryBrowser>

@@ -2,18 +2,16 @@ import type { IconName } from '#lib/components/Icon.svelte';
 
 /** What is on disk. */
 export type EpisodeState = 'ready' | 'processing' | 'downloading' | 'missing';
-/** What a viewer can do with an episode: each one has its own colour, icon and word. */
+/** What a viewer can do with an episode. */
 export type EpisodeTone = 'watched' | 'ready' | 'loading' | 'missing' | 'soon';
 
-type ToneLook = { color: string; icon: IconName; label: string; count: string };
-
-/** In the order used by the summary above the list. */
-export const TONES: Record<EpisodeTone, ToneLook> = {
-    watched: { color: 'var(--pw-ok)', icon: 'check-alt', label: 'ep.watched', count: 'eps.watched' },
-    ready: { color: 'var(--pw-active-fg)', icon: 'play', label: 'ep.ready', count: 'eps.ready' },
-    loading: { color: 'var(--pw-loading)', icon: 'download', label: 'ep.loading', count: 'ep.loading' },
-    missing: { color: 'var(--pw-star)', icon: 'cloud', label: 'player.episode_missing', count: 'eps.missing' },
-    soon: { color: 'var(--pw-soon)', icon: 'clock', label: 'eps.soon', count: 'eps.soon' }
+/** Colour of the state, and the icon drawn on the picture. */
+export const TONES: Record<EpisodeTone, { color: string; icon: IconName | null }> = {
+    watched: { color: 'var(--pw-ok)', icon: 'play' },
+    ready: { color: 'var(--pw-active-fg)', icon: 'play' },
+    loading: { color: 'var(--pw-loading)', icon: null },
+    missing: { color: 'var(--pw-star)', icon: 'download' },
+    soon: { color: 'var(--pw-soon)', icon: 'clock' }
 };
 
 export function episodeTone(status: EpisodeState, completed: boolean, unaired: boolean): EpisodeTone {
@@ -21,10 +19,4 @@ export function episodeTone(status: EpisodeState, completed: boolean, unaired: b
     if (completed) return 'watched';
     if (status === 'ready') return 'ready';
     return unaired ? 'soon' : 'missing';
-}
-
-export function countTones(tones: EpisodeTone[]): { tone: EpisodeTone; count: number }[] {
-    return (Object.keys(TONES) as EpisodeTone[])
-        .map((tone) => ({ tone, count: tones.filter((other) => other === tone).length }))
-        .filter(({ count }) => count > 0);
 }

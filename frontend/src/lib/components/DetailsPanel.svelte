@@ -2,11 +2,11 @@
     import { fade, fly } from 'svelte/transition';
     import {
         api,
+        type Episode,
         type MediaWithEpisodes,
         type Media,
         type TmdbDetail,
-        type TmdbSearchItem,
-        type WatchProgress
+        type TmdbSearchItem
     } from '#lib/api.ts';
     import { fmtDuration } from '#lib/duration.ts';
     import { episodeName } from '#lib/episodeName.ts';
@@ -14,18 +14,24 @@
     import { titleHref } from '#lib/mediaKind.ts';
     import { MOTION } from '#lib/motion.ts';
     import { resumeEpisode, watchHref } from '#lib/resume.ts';
+    import { byEpisode, secondsLeft, toggleWatched, type ProgressByEpisode } from '#lib/watched.ts';
     import CastModal from './CastModal.svelte';
     import Cover from './Cover.svelte';
     import Icon from './Icon.svelte';
+    import WatchedButton from './WatchedButton.svelte';
 
-    let { item, onclose }: { item: Media; onclose: () => void } = $props();
+    let { item, onclose, onWatched }: { item: Media; onclose: () => void; onWatched?: () => void } = $props();
 
     type Extra = {
         media: MediaWithEpisodes | null;
-        progress: WatchProgress[];
+        progress: ProgressByEpisode;
+        /** A movie stopped in the middle */
+        begun: boolean;
+        /** Episode the list is built around. Stays the same when episodes are marked. */
+        around: Episode | null;
         detail: TmdbDetail | null;
         similar: TmdbSearchItem[];
-        /** Titles in the season of the next episode, by episode number */
+        /** Titles in the season of `around`, by episode number */
         titles: Map<number, string>;
     };
 
@@ -44,18 +50,18 @@
     const isShow = $derived(item.media_type === 'tv');
     const href = $derived(titleHref(item.media_type, item.tmdb_id ?? item.id));
     const episodes = $derived(extra?.media?.episodes ?? []);
-    const next = $derived(resumeEpisode(episodes, extra?.progress ?? []));
-    const started = $derived(isShow ? !!next?.started : !!extra?.progress.some((p) => !p.completed && p.position > 0));
+    const next = $derived(resumeEpisode(episodes, [...(extra?.progress.values() ?? [])]));
+    const started = $derived(isShow ? !!next?.started : !!extra?.begun);
     const playHref = $derived(
         isShow ? next && watchHref(item.id, next.episode.id) : item.file_path ? watchHref(item.id) : null
     );
-    const seen = $derived(new Set(extra?.progress.filter((p) => p.completed).map((p) => p.episode_id)));
     const season = $derived.by(() => {
-        if (!next) return [];
+        const around = extra?.around;
+        if (!around) return [];
         const list = episodes
-            .filter((ep) => ep.season === next.episode.season && ep.file_path)
+            .filter((ep) => ep.season === around.season && ep.file_path)
             .sort((a, b) => a.episode - b.episode);
-        const at = list.findIndex((ep) => ep.id === next.episode.id);
+        const at = list.findIndex((ep) => ep.id === around.id);
         const from = Math.max(0, Math.min(at - EPISODES_BEFORE, list.length - EPISODES_MAX));
         return list.slice(from, from + EPISODES_MAX);
     });
@@ -69,10 +75,21 @@
         ].filter(Boolean)
     );
 
-    async function seasonTitles(tmdbId: number, show: MediaWithEpisodes, progress: WatchProgress[]) {
-        const at = resumeEpisode(show.episodes, progress);
-        const list = at ? await api.tmdbSeason(tmdbId, at.episode.season).catch(() => []) : [];
+    async function seasonTitles(tmdbId: number, season: number) {
+        const list = await api.tmdbSeason(tmdbId, season).catch(() => []);
         return new Map(list.map((ep) => [ep.episode_number, ep.name]));
+    }
+
+    async function mark(ep: Episode) {
+        if (!extra) return;
+        const { id } = item;
+        const before = extra;
+        const saved = await toggleWatched(id, ep, before.progress, (progress) => {
+            const changed = { ...before, progress };
+            cache.set(id, changed);
+            if (item.id === id) extra = changed;
+        });
+        if (saved) onWatched?.();
     }
 
     $effect(() => {
@@ -86,17 +103,22 @@
             const local = Promise.all([
                 kind === 'tv' ? api.getMedia(id).catch(() => null) : null,
                 api.listMediaProgress(id).catch(() => [])
-            ]);
-            const [[media, progress], titles, detail, similar] = await Promise.all([
+            ]).then(([show, list]) => ({
+                media: show,
+                progress: byEpisode(list),
+                begun: list.some((p) => !p.completed && p.position > 0),
+                around: show && (resumeEpisode(show.episodes, list)?.episode ?? null)
+            }));
+            const [show, titles, detail, similar] = await Promise.all([
                 local,
-                local.then(([show, done]) =>
-                    show && tmdb_id != null ? seasonTitles(tmdb_id, show, done) : new Map<number, string>()
+                local.then(({ around }) =>
+                    around && tmdb_id != null ? seasonTitles(tmdb_id, around.season) : new Map<number, string>()
                 ),
                 tmdb_id == null ? null : api.tmdbDetail(kind, tmdb_id).catch(() => null),
                 tmdb_id == null ? [] : api.tmdbSimilar(kind, tmdb_id).catch(() => [])
             ]);
             if (stale) return;
-            extra = { media, progress, detail, similar, titles };
+            extra = { ...show, detail, similar, titles };
             cache.set(id, extra);
         }, PAUSE_MS);
         return () => {
@@ -142,18 +164,22 @@
                 <section>
                     <h3>{t('media.season_n', { n: season[0].season })}</h3>
                     {#each season as ep (ep.id)}
-                        <a
-                            class="line"
-                            class:seen={seen.has(ep.id)}
-                            class:on={ep.id === next?.episode.id}
-                            href={watchHref(item.id, ep.id)}
-                        >
-                            <span>{ep.episode}</span>
-                            <span class="pw-cut"
-                                >{episodeName(ep.episode, extra?.titles.get(ep.episode), ep.title)}</span
-                            >
-                            <span>{fmtDuration(ep.duration)}</span>
-                        </a>
+                        {@const name = episodeName(ep.episode, extra?.titles.get(ep.episode), ep.title)}
+                        {@const progress = extra?.progress.get(ep.id)}
+                        {@const watched = progress?.completed === true}
+                        {@const left = secondsLeft(progress)}
+                        <div class="line" class:watched class:on={ep.id === next?.episode.id}>
+                            <a href={watchHref(item.id, ep.id)}>
+                                <span>{ep.episode}</span>
+                                <span class="pw-cut">{name}</span>
+                                <span
+                                    >{left > 0
+                                        ? t('cw.left', { t: fmtDuration(left) })
+                                        : fmtDuration(ep.duration)}</span
+                                >
+                            </a>
+                            <WatchedButton {watched} title={name} onclick={() => mark(ep)} />
+                        </div>
                     {/each}
                 </section>
             {/if}
@@ -291,27 +317,40 @@
         font-weight: 600;
     }
     .line {
+        display: flex;
+        align-items: center;
+        margin-inline: -8px;
+        border-radius: 8px;
+    }
+    .line a {
         display: grid;
         grid-template-columns: 22px minmax(0, 1fr) auto;
         align-items: center;
+        flex: 1;
         gap: 8px;
-        min-height: 34px;
-        margin-inline: -8px;
-        padding: 0 8px;
-        border-radius: 6px;
+        min-width: 0;
+        min-height: 36px;
+        padding: 0 4px 0 8px;
         color: inherit;
         text-decoration: none;
     }
     .line:hover {
         background: var(--pw-up2);
     }
-    .line > :first-child,
-    .line > :last-child,
-    .line.seen {
+    .line a > :is(:first-child, :last-child),
+    .line.watched a {
         color: var(--pw-fg-dim);
     }
+    .line a > :last-child {
+        font-size: 13px;
+        font-variant-numeric: tabular-nums;
+    }
     .line.on {
-        color: var(--pw-accent);
+        background: var(--pw-active);
+    }
+    .line.on a,
+    .line.on a > * {
+        color: var(--pw-active-fg);
         font-weight: 600;
     }
     .cast {

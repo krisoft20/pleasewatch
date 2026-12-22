@@ -6,7 +6,7 @@
     import { fmtDay } from '#lib/format.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import type { EpisodeRecord, TmdbEpisode, WatchProgress } from '#lib/types.ts';
-    import Icon from '../Icon.svelte';
+    import WatchedMark from '../WatchedMark.svelte';
     import NavRow from './NavRow.svelte';
     import PickRow from './PickRow.svelte';
 
@@ -112,7 +112,7 @@
                         {#if current}
                             <span class="playing" aria-hidden="true"><i></i><i></i><i></i></span>
                         {:else if watched}
-                            <span class="check"><Icon name="check-alt" class="w-3 h-3" strokeWidth={3} /></span>
+                            <span class="check"><WatchedMark watched /></span>
                         {/if}
                         {#if share > 0 && !watched}<span class="bar" style:width="{share * 100}%"></span>{/if}
                     </span>
@@ -193,13 +193,6 @@
         position: absolute;
         top: 5px;
         right: 5px;
-        display: grid;
-        width: 18px;
-        height: 18px;
-        place-items: center;
-        border-radius: 50%;
-        background: var(--pw-accent);
-        color: var(--pw-on-accent);
     }
     .bar {
         position: absolute;

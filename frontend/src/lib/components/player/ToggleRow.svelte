@@ -17,16 +17,16 @@
 </script>
 
 <button class="pw-opt" role="switch" aria-checked={value} aria-label={label} onclick={onChange}>
-    {#if icon}<Icon name={icon} class="w-[18px] h-[18px]" />{/if}
+    {#if icon}<i class="pw-opt-lead"><Icon name={icon} class="w-5 h-5" /></i>{/if}
     <span>
         <b>{label}</b>
         {#if desc}<small>{desc}</small>{/if}
     </span>
-    <i class:on={value}></i>
+    <i class="switch" class:on={value}></i>
 </button>
 
 <style>
-    i {
+    .switch {
         position: relative;
         flex: none;
         width: 36px;
@@ -35,7 +35,7 @@
         background: var(--pw-up3);
         transition: background var(--pw-medium);
     }
-    i::after {
+    .switch::after {
         position: absolute;
         top: 3px;
         left: 3px;

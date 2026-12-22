@@ -133,6 +133,8 @@
         display: grid;
         grid-template-columns: minmax(0, 1fr);
         align-content: start;
+        /* Without it rows with a long description are squeezed when the list is scrolled */
+        grid-auto-rows: max-content;
         gap: 16px;
         min-height: 0;
         padding: 4px 18px 18px;

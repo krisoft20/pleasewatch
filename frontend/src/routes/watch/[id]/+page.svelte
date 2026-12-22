@@ -17,6 +17,7 @@
     import { watchTogether } from '#lib/stores/watchTogether.ts';
     import { get } from 'svelte/store';
     import { episodeCode } from '#lib/episodeCode.ts';
+    import { byEpisode, type ProgressByEpisode } from '#lib/watched.ts';
     import { progressSaver } from '#lib/watchProgress.ts';
 
     function announcePartyEpisode(epId: string) {
@@ -35,6 +36,8 @@
     let loading = $state(true);
     let err = $state('');
     let resumeAt = $state(0);
+    /** Marks in the list of episodes. */
+    let episodeProgress = $state.raw<ProgressByEpisode>(new Map());
     let subLoad = 0;
 
     const id = $derived(page.params.id ?? '');
@@ -83,6 +86,11 @@
         }
     }
 
+    async function loadMarks(mediaId: string) {
+        const list = await api.listMediaProgress(mediaId).catch(() => null);
+        if (list) episodeProgress = byEpisode(list);
+    }
+
     const onProgress = progressSaver(() => media && { media_id: media.id, episode_id: cur?.id ?? null });
 
     onMount(async () => {
@@ -121,6 +129,7 @@
         if (m.media_type === 'tv' && cur) announcePartyEpisode(cur.id);
 
         loadSubs(ownerId);
+        if (m.media_type === 'tv') void loadMarks(m.id);
         if (m.media_type === 'tv' && m.tmdb_id && cur) {
             const tmdbId = m.tmdb_id;
             const season = cur.season;
@@ -153,6 +162,7 @@
         subs = [];
         cur = ep;
         announcePartyEpisode(ep.id);
+        void loadMarks(media.id);
         await loadSubs(ep.id);
         if (media.tmdb_id && tmdbEps[0]?.season_number !== ep.season) {
             try {
@@ -213,6 +223,7 @@
         subtitles={subs}
         episodes={(media.episodes ?? []).map((e) => ({ ...e, media_id: media!.id }))}
         tmdbEpisodes={tmdbEps}
+        {episodeProgress}
         introStart={cur?.intro_start ?? null}
         introEnd={cur?.intro_end ?? null}
         creditsStart={cur?.credits_start ?? null}

@@ -22,10 +22,10 @@
 </script>
 
 <button class="pw-opt {tone ?? ''}" onclick={onClick}>
-    {#if icon}<Icon name={icon} class="w-[18px] h-[18px]" />{/if}
+    {#if icon}<i class="pw-opt-lead"><Icon name={icon} class="w-5 h-5" /></i>{/if}
     <span><b>{label}</b></span>
     {#if value}<em>{value}</em>{/if}
-    {#if count > 0}<i>{count}</i>{/if}
+    {#if count > 0}<i class="count">{count}</i>{/if}
     {#if leads}<Icon name="chevron-right" class="w-4 h-4" strokeWidth={2} />{/if}
 </button>
 
@@ -36,7 +36,7 @@
     .danger {
         color: var(--pw-danger);
     }
-    i {
+    .count {
         min-width: 20px;
         padding: 1px 6px;
         border-radius: 99px;

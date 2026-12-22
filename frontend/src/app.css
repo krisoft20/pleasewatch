@@ -1304,7 +1304,7 @@ select {
     display: flex;
     align-items: center;
     gap: 16px;
-    margin: 34px 0 10px;
+    margin: 34px 0 16px;
 }
 .pw-season-tabs {
     position: relative;
@@ -1369,9 +1369,8 @@ select {
 }
 .pw-episodes {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
-    gap: 2px 24px;
-    margin-inline: -8px;
+    grid-template-columns: repeat(auto-fill, minmax(clamp(150px, 16vw, 210px), 1fr));
+    gap: 18px 14px;
 }
 .pw-ep-note {
     padding: 24px 0;
@@ -1492,6 +1491,15 @@ select {
     flex: none;
     color: var(--pw-fg-dim);
 }
+/* Column in front of the label: an icon, or the check mark of the picked row */
+.pw-opt-lead {
+    display: grid;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    place-items: center;
+    color: var(--pw-fg-dim);
+}
 .pw-opt > span {
     display: grid;
     flex: 1;
@@ -1521,6 +1529,33 @@ select {
     color: var(--pw-fg-dim);
     font-size: 13px;
     font-weight: 500;
+}
+/* Rows of one kind under a heading with an icon. The colour comes from --tone. */
+.pw-opt-group {
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--pw-deep);
+}
+.pw-opt-group + .pw-opt-group {
+    margin-top: 10px;
+}
+.pw-opt-group > h3 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    padding: 8px 8px 6px 7px;
+    font-size: 14.5px;
+    font-weight: 600;
+}
+.pw-opt-group > h3 > i {
+    display: grid;
+    width: 28px;
+    height: 28px;
+    place-items: center;
+    border-radius: 8px;
+    background: color-mix(in oklch, var(--tone) 17%, transparent);
+    color: var(--tone);
 }
 .pw-opt-note {
     margin: 0;

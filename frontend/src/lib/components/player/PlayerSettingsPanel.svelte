@@ -147,7 +147,7 @@
         />
         <hr />
         <ToggleRow
-            icon="next-track"
+            icon="next-episode"
             label={t('player.auto_next_episode')}
             value={autoNextEpisode}
             onChange={() => keep(PLAYER_KEYS.autoNext, (autoNextEpisode = !autoNextEpisode))}
