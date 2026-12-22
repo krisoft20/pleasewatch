@@ -3,15 +3,11 @@
     import { api, type User } from '#lib/api.ts';
     import { i18n, t, LANGS } from '#lib/i18n.svelte.ts';
     import Flag from '#lib/components/Flag.svelte';
+    import Icon from '#lib/components/Icon.svelte';
 
     let { user, onclose }: { user: User; onclose: () => void } = $props();
 
     const isAdmin = $derived(user.role === 'admin');
-
-    function nav(path: string) {
-        onclose();
-        goto(path);
-    }
 
     async function logout() {
         try {
@@ -19,118 +15,118 @@
         } catch {}
         goto('/login', { replace: true });
     }
+
+    function setLanguage(code: (typeof LANGS)[number]['code']) {
+        i18n.set(code);
+        location.reload();
+    }
 </script>
 
-<div class="pw-menu-id">
-    <div class="pw-menu-id-name">
-        <span class="pw-menu-id-username">{user.username}</span>
-        {#if isAdmin}<span class="pw-admin-badge">Admin</span>{/if}
-    </div>
-    <div class="pw-menu-id-email">{user.email}</div>
+<div class="who">
+    <b class="pw-cut">{user.username}</b>
+    <small class="pw-cut">{user.email}</small>
 </div>
 
-<div class="pw-menu-sep"></div>
-
-<div class="pw-menu-rows">
-    <button class="pw-menu-row" onclick={() => nav('/')}>
-        <svg
-            class="pw-menu-row-ico"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-        >
-            <path d="M3 11l9-8 9 8" /><path d="M5 10v10h14V10" />
-        </svg>
-        {t('menu.home')}
-    </button>
+<div class="rows">
+    <a class="row" href="/learn" onclick={onclose}><Icon name="cards" class="ico" />{t('learn.page_title')}</a>
     {#if isAdmin}
-        <button class="pw-menu-row" onclick={() => nav('/admin')}>
-            <svg
-                class="pw-menu-row-ico"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-            >
-                <circle cx="12" cy="12" r="3" />
-                <path
-                    d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.36.16.66.42.88.74.22.32.34.7.34 1.09 0 .39-.12.77-.34 1.09-.22.32-.52.58-.88.74z"
-                />
-            </svg>
-            {t('menu.admin')}
-        </button>
+        <a class="row" href="/admin" onclick={onclose}><Icon name="gear" class="ico" />{t('menu.admin')}</a>
     {/if}
-    <button class="pw-menu-row" onclick={() => nav('/about')}>
-        <svg
-            class="pw-menu-row-ico"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-        >
-            <circle cx="12" cy="12" r="9" />
-            <path d="M12 11v6M12 7h.01" />
-        </svg>
-        {t('menu.about')}
-    </button>
+    <a class="row" href="/about" onclick={onclose}><Icon name="info" class="ico" />{t('menu.about')}</a>
 </div>
 
-<div class="pw-menu-sep"></div>
-
-<div class="pw-menu-lang">
-    <span class="pw-menu-lang-label">{t('menu.language')}</span>
-    <div class="pw-menu-lang-chips">
-        {#each LANGS as l (l.code)}
-            <button
-                class="pw-menu-lang-chip"
-                class:is-active={i18n.lang === l.code}
-                onclick={() => {
-                    i18n.set(l.code);
-                    location.reload();
-                }}
-                aria-label={l.name}
-                type="button"
-            >
-                <Flag code={l.country} />
-                <span class="pw-menu-lang-code">{l.code}</span>
-                <span class="pw-menu-lang-name">{l.name}</span>
-            </button>
-        {/each}
-    </div>
+<div class="rows" role="group" aria-label={t('menu.language')}>
+    {#each LANGS as lang (lang.code)}
+        <button class="row" aria-pressed={i18n.lang === lang.code} onclick={() => setLanguage(lang.code)}>
+            <span class="flag"><Flag code={lang.country} /></span>
+            {lang.name}
+            {#if i18n.lang === lang.code}<Icon name="check-alt" class="on" strokeWidth={2.4} />{/if}
+        </button>
+    {/each}
 </div>
 
-<div class="pw-menu-sep"></div>
-
-<div class="pw-menu-rows">
-    <button class="pw-menu-row pw-menu-row-danger" onclick={logout}>
-        <svg
-            class="pw-menu-row-ico"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-        >
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-            <polyline points="16 17 21 12 16 7" />
-            <line x1="21" y1="12" x2="9" y2="12" />
-        </svg>
-        {t('menu.logout')}
-    </button>
+<div class="rows">
+    <button class="row out" onclick={logout}><Icon name="logout-right" class="ico" />{t('menu.logout')}</button>
 </div>
+
+<style>
+    /* Icons and flags share one column, names the next one */
+    .who,
+    .rows {
+        padding: 6px;
+    }
+    .who {
+        padding: 14px 16px 10px;
+        line-height: 1.4;
+    }
+    .who b {
+        font-size: 15px;
+        font-weight: 600;
+    }
+    .who small {
+        color: var(--pw-fg-dim);
+        font-size: 13px;
+    }
+    .rows {
+        border-top: 1px solid var(--pw-line);
+    }
+    .row {
+        display: grid;
+        grid-template-columns: 20px minmax(0, 1fr) 16px;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        height: 38px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 7px;
+        background: none;
+        color: inherit;
+        font: inherit;
+        font-size: 14px;
+        font-weight: 500;
+        line-height: 1;
+        text-align: left;
+        text-decoration: none;
+        cursor: pointer;
+        transition: background var(--pw-fast);
+    }
+    .row:hover {
+        background: var(--pw-up2);
+    }
+    .row:focus-visible {
+        outline: 2px solid var(--pw-accent);
+        outline-offset: -2px;
+    }
+    .row :global(.ico) {
+        width: 20px;
+        height: 20px;
+        color: var(--pw-fg-dim);
+    }
+    .row:hover :global(.ico) {
+        color: inherit;
+    }
+    .flag {
+        display: grid;
+        place-items: center;
+    }
+    .flag :global(svg) {
+        width: 20px;
+        height: 14px;
+        border-radius: 3px;
+    }
+    .row :global(.on) {
+        width: 16px;
+        height: 16px;
+        color: var(--pw-accent);
+    }
+    .out,
+    .out :global(.ico) {
+        color: var(--pw-danger);
+    }
+    @media (max-width: 860px) {
+        .row {
+            height: 46px;
+        }
+    }
+</style>

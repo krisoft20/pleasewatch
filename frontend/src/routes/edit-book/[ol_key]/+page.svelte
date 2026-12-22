@@ -4,7 +4,11 @@
     import { page } from '$app/state';
     import { version } from '$app/env';
     import { api, HttpError, type EditBlock, type EditChapter, type EditOutline, type EditSeg } from '#lib/api.ts';
+    import { explain } from '#lib/errors.ts';
     import { t, plural } from '#lib/i18n.svelte.ts';
+    import { bookHref } from '#lib/books.ts';
+    import Icon, { type IconName } from '#lib/components/Icon.svelte';
+    import { EDITOR_PAPER } from '#lib/reader.ts';
     import {
         caretAtEdge,
         cloneSegs,
@@ -170,7 +174,8 @@
     function dbgWhat(el: EventTarget | null): string {
         if (!(el instanceof Element)) return String(el);
         const b = el.closest('button');
-        if (b) return `button "${b.getAttribute('aria-label') ?? b.textContent?.trim()}"${b.disabled ? ' DISABLED' : ''}`;
+        if (b)
+            return `button "${b.getAttribute('aria-label') ?? b.textContent?.trim()}"${b.disabled ? ' DISABLED' : ''}`;
         const p = el.closest('[contenteditable]');
         if (p) return 'paragraph';
         return `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}`;
@@ -182,10 +187,14 @@
         : '';
     if (debug) {
         for (const ty of ['touchstart', 'touchend', 'click']) {
-            document.addEventListener(ty, (e) => {
-                const top = e.target instanceof Element && e.target.closest('.pw-ed-bar');
-                if (ty === 'click' || top) dlog(`${ty} on ${dbgWhat(e.target)}`);
-            }, true);
+            document.addEventListener(
+                ty,
+                (e) => {
+                    const top = e.target instanceof Element && e.target.closest('.pw-ed-bar');
+                    if (ty === 'click' || top) dlog(`${ty} on ${dbgWhat(e.target)}`);
+                },
+                true
+            );
         }
     }
 
@@ -369,7 +378,7 @@
             root?.scrollTo({ top: 0 });
             if (isDirty()) scheduleSave();
         } catch (e) {
-            chapterErr = (e as Error).message || t('edit.load_failed');
+            chapterErr = explain(e, t('edit.load_failed'));
         } finally {
             chapterLoading = false;
         }
@@ -846,7 +855,12 @@
     function wordAt(text: string, pos: number): [number, number] {
         const w = /[\p{L}\p{N}'’-]/u;
         let at = pos;
-        for (let n = 0; n < 3 && at > 0 && !w.test(text[at - 1]) && !w.test(text[at] ?? '') && text[at - 1] !== '\n'; n++) at--;
+        for (
+            let n = 0;
+            n < 3 && at > 0 && !w.test(text[at - 1]) && !w.test(text[at] ?? '') && text[at - 1] !== '\n';
+            n++
+        )
+            at--;
         let a = at;
         let b = at;
         while (a > 0 && w.test(text[a - 1])) a--;
@@ -862,7 +876,9 @@
         const liveNode = liveKey != null ? nodes.get(liveKey) : undefined;
         const live = liveNode ? selectionIn(liveNode) : null;
         const at = liveKey != null && live ? { key: liveKey, start: live.start, end: live.end } : lastSel;
-        dlog(`format ${mark}: live ${live ? `${live.start}-${live.end}` : 'none'}, using ${at ? `${at.start}-${at.end}` : 'nothing'}`);
+        dlog(
+            `format ${mark}: live ${live ? `${live.start}-${live.end}` : 'none'}, using ${at ? `${at.start}-${at.end}` : 'nothing'}`
+        );
         if (!at) {
             flash(t('edit.hint'));
             return;
@@ -1128,39 +1144,65 @@
             .filter(Boolean)
             .join(' ');
     }
+
+    const paper = $derived(theme === 'light' ? EDITOR_PAPER : null);
+    const themeLabel = $derived(t(theme === 'dark' ? 'edit.theme_light' : 'edit.theme_dark'));
 </script>
 
-<svelte:head><title>{outline ? `${outline.title} - edit` : 'edit'} - pleasewatch</title></svelte:head>
+<svelte:head><title>{t('edit.page_title', { title: outline?.title ?? '' })} - pleasewatch</title></svelte:head>
 <svelte:document onselectionchange={onSelectionChange} onpointerdown={closeMore} onkeydown={closeMore} />
 
-<div class="pw-ed" class:history-open={historyOpen} data-theme={theme} bind:this={root}>
+<!-- The caret stays in the text: focus is not moved and a tap is handled before the click -->
+{#snippet textTool(icon: IconName, label: string, action: () => void, disabled = false, keys = '')}
+    <button
+        class="pw-tool"
+        onmousedown={(e) => e.preventDefault()}
+        ontouchend={(e) => tapped(e, action)}
+        onclick={action}
+        {disabled}
+        aria-label={label}
+        title={keys ? `${label} (${keys})` : label}
+    >
+        <Icon name={icon} class="w-5 h-5" />
+    </button>
+{/snippet}
+
+{#snippet menuTool(icon: IconName, label: string, action: () => void, disabled = false)}
+    <button
+        onmousedown={(e) => e.preventDefault()}
+        ontouchend={(e) => tapped(e, () => pick(action))}
+        onclick={() => pick(action)}
+        {disabled}
+    >
+        <Icon name={icon} class="w-[18px] h-[18px]" />{label}
+    </button>
+{/snippet}
+
+<div
+    class="pw-ed"
+    class:pw-paper={theme === 'light'}
+    class:history-open={historyOpen}
+    data-theme={theme}
+    style:--page={paper?.page}
+    style:--ink={paper?.ink}
+    style:--pw-accent={paper?.accent}
+    style:--pw-on-accent={paper?.onAccent}
+    bind:this={root}
+>
     <header class="pw-ed-bar" class:tools-afloat={toolsTop != null}>
-        <a class="pw-ed-icon" href={`/book/${olKey}`} onclick={backToBook} aria-label={t('edit.back')} title={t('edit.back')}>
-            <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"><polyline points="15 18 9 12 15 6" /></svg
-            >
+        <a
+            class="pw-tool"
+            href={bookHref(olKey)}
+            onclick={backToBook}
+            aria-label={t('edit.back')}
+            title={t('edit.back')}
+        >
+            <Icon name="chevron-left" class="w-5 h-5" strokeWidth={2} />
         </a>
         <button class="pw-ed-where" onclick={() => (chaptersOpen = !chaptersOpen)} aria-expanded={chaptersOpen}>
             <span class="pw-ed-book">{outline?.title ?? ''}</span>
             <span class="pw-ed-chapter">{chapter?.title ?? ''}</span>
-            <svg
-                class="pw-ed-caret"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"><polyline points="6 9 12 15 18 9" /></svg
-            >
+            <span class="pw-ed-caret"><Icon name="chevron-down" class="w-4 h-4" strokeWidth={2} /></span>
         </button>
 
         <div class="pw-ed-tools" class:is-hidden={!outline}>
@@ -1172,105 +1214,21 @@
                 {/if}
             </span>
             {#if saveState === 'conflict'}
-                <button class="pw-ed-text-btn" onclick={reloadChapter}>{t('edit.reload')}</button>
+                <button class="pw-btn" onclick={reloadChapter}>{t('edit.reload')}</button>
             {/if}
             <div
                 class="pw-ed-edit-tools"
                 class:is-afloat={toolsTop != null}
                 style:top={toolsTop != null ? `${toolsTop}px` : null}
             >
-                <button
-                    class="pw-ed-icon"
-                    onmousedown={(e) => e.preventDefault()}
-                    ontouchend={(e) => tapped(e, () => toolbarBreak(false))}
-                    onclick={() => toolbarBreak(false)}
-                    aria-label={t('edit.new_paragraph')}
-                    title={`${t('edit.new_paragraph')} (Enter)`}
-                >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><path d="M13 4v16" /><path d="M17 4v16" /><path d="M19 4H9.5a4.5 4.5 0 0 0 0 9H13" /></svg
-                    >
-                </button>
-                <button
-                    class="pw-ed-icon"
-                    onmousedown={(e) => e.preventDefault()}
-                    ontouchend={(e) => tapped(e, () => toolbarBreak(true))}
-                    onclick={() => toolbarBreak(true)}
-                    aria-label={t('edit.line_break')}
-                    title={`${t('edit.line_break')} (Shift+Enter)`}
-                >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><polyline points="9 10 4 15 9 20" /><path d="M20 4v7a4 4 0 0 1-4 4H4" /></svg
-                    >
-                </button>
+                {@render textTool('paragraph', t('edit.new_paragraph'), () => toolbarBreak(false), false, 'Enter')}
+                {@render textTool('line-break', t('edit.line_break'), () => toolbarBreak(true), false, 'Shift+Enter')}
                 <span class="pw-ed-divider" aria-hidden="true"></span>
-                <button
-                    class="pw-ed-icon"
-                    onmousedown={(e) => e.preventDefault()}
-                    ontouchend={(e) => tapped(e, () => format('b'))}
-                    onclick={() => format('b')}
-                    disabled={!boldOk}
-                    aria-label={t('edit.bold')}
-                    title={`${t('edit.bold')} (Ctrl+B)`}
-                >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.5"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><path d="M7 4h6.5a4 4 0 0 1 0 8H7z" /><path d="M7 12h7.5a4 4 0 0 1 0 8H7z" /></svg
-                    >
-                </button>
-                <button
-                    class="pw-ed-icon"
-                    onmousedown={(e) => e.preventDefault()}
-                    ontouchend={(e) => tapped(e, () => format('i'))}
-                    onclick={() => format('i')}
-                    disabled={!italicOk}
-                    aria-label={t('edit.italic')}
-                    title={`${t('edit.italic')} (Ctrl+I)`}
-                >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><line x1="19" y1="4" x2="10" y2="4" /><line x1="14" y1="20" x2="5" y2="20" /><line
-                            x1="15"
-                            y1="4"
-                            x2="9"
-                            y2="20"
-                        /></svg
-                    >
-                </button>
+                {@render textTool('bold', t('edit.bold'), () => format('b'), !boldOk, 'Ctrl+B')}
+                {@render textTool('italic', t('edit.italic'), () => format('i'), !italicOk, 'Ctrl+I')}
                 <div class="pw-ed-more">
                     <button
-                        class="pw-ed-icon"
-                        class:on={moreOpen}
+                        class="pw-tool"
                         onmousedown={(e) => e.preventDefault()}
                         ontouchend={(e) => tapped(e, () => (moreOpen = !moreOpen))}
                         onclick={() => (moreOpen = !moreOpen)}
@@ -1278,173 +1236,55 @@
                         aria-label={t('edit.more')}
                         title={t('edit.more')}
                     >
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"
-                            ><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle
-                                cx="19"
-                                cy="12"
-                                r="1.8"
-                            /></svg
-                        >
+                        <Icon name="more" class="w-5 h-5" />
                     </button>
                     {#if moreOpen}
                         <div class="pw-ed-more-menu">
-                            <button
-                                onmousedown={(e) => e.preventDefault()}
-                                ontouchend={(e) => tapped(e, () => pick(() => format('m')))}
-                                onclick={() => pick(() => format('m'))}
-                                disabled={!monoOk}
-                            >
-                                <svg
-                                    width="16"
-                                    height="16"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="2"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    ><polyline points="5 8 9 12 5 16" /><line x1="12" y1="17" x2="19" y2="17" /></svg
-                                >
-                                <span>{t('edit.log_line')}</span>
-                            </button>
-                            <button
-                                onmousedown={(e) => e.preventDefault()}
-                                ontouchend={(e) => tapped(e, () => pick(sceneBreak))}
-                                onclick={() => pick(sceneBreak)}
-                            >
-                                <svg
-                                    width="18"
-                                    height="18"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.6"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    ><path d="M4 9v6M1.4 10.5l5.2 3M6.6 10.5l-5.2 3" /><path
-                                        d="M12 9v6M9.4 10.5l5.2 3M14.6 10.5l-5.2 3"
-                                    /><path d="M20 9v6M17.4 10.5l5.2 3M22.6 10.5l-5.2 3" /></svg
-                                >
-                                <span>{t('edit.scene_break')}</span>
-                            </button>
+                            {@render menuTool('terminal', t('edit.log_line'), () => format('m'), !monoOk)}
+                            {@render menuTool('asterisk', t('edit.scene_break'), sceneBreak)}
                         </div>
                     {/if}
                 </div>
+                <span class="pw-ed-divider" aria-hidden="true"></span>
                 <button
-                    class="pw-ed-icon"
+                    class="pw-tool"
                     onclick={undo}
                     disabled={!canUndo}
                     aria-label={t('edit.undo')}
                     title={`${t('edit.undo')} (Ctrl+Z)`}
                 >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg
-                    >
+                    <Icon name="undo" class="w-5 h-5" />
                 </button>
                 <button
-                    class="pw-ed-icon pw-ed-redo"
+                    class="pw-tool"
                     onclick={redo}
                     disabled={!canRedo}
                     aria-label={t('edit.redo')}
                     title={`${t('edit.redo')} (Ctrl+Shift+Z)`}
                 >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><path d="m15 14 5-5-5-5" /><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" /></svg
-                    >
+                    <Icon name="redo" class="w-5 h-5" />
                 </button>
             </div>
             <button
-                class="pw-ed-icon"
-                class:on={historyOpen}
+                class="pw-tool"
                 onclick={() => (historyOpen = !historyOpen)}
                 aria-label={t('edit.history')}
                 title={t('edit.history')}
                 aria-pressed={historyOpen}
             >
-                <svg
-                    width="17"
-                    height="17"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    ><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><polyline points="3 3 3 8 8 8" /><polyline
-                        points="12 7 12 12 15 14"
-                    /></svg
-                >
+                <Icon name="history" class="w-5 h-5" />
             </button>
-            <button
-                class="pw-ed-icon"
-                onclick={toggleTheme}
-                aria-label={theme === 'dark' ? t('edit.theme_light') : t('edit.theme_dark')}
-                title={theme === 'dark' ? t('edit.theme_light') : t('edit.theme_dark')}
-            >
-                {#if theme === 'dark'}
-                    <svg
-                        width="17"
-                        height="17"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><circle cx="12" cy="12" r="4" /><path
-                            d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"
-                        /></svg
-                    >
-                {:else}
-                    <svg
-                        width="17"
-                        height="17"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></svg
-                    >
-                {/if}
+            <button class="pw-tool" onclick={toggleTheme} aria-label={themeLabel} title={themeLabel}>
+                <Icon name={theme === 'dark' ? 'sun' : 'moon'} class="w-5 h-5" />
             </button>
             {#if outline?.is_admin}
                 <button
-                    class="pw-ed-icon"
-                    class:on={accessOpen}
+                    class="pw-tool"
                     onclick={() => (accessOpen = true)}
                     aria-label={t('edit.access.title')}
                     title={t('edit.access.title')}
                 >
-                    <svg
-                        width="17"
-                        height="17"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        ><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path
-                            d="M22 21v-2a4 4 0 0 0-3-3.87"
-                        /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg
-                    >
+                    <Icon name="users" class="w-5 h-5" />
                 </button>
             {/if}
         </div>
@@ -1459,7 +1299,7 @@
     {:else if outline}
         <div class="pw-ed-body">
             <nav class="pw-ed-toc" class:open={chaptersOpen} aria-label={t('edit.chapters')}>
-                <div class="pw-ed-toc-head">{t('edit.chapters')}</div>
+                <h2 class="pw-ed-toc-head">{t('edit.chapters')}</h2>
                 <ol>
                     {#each outline.chapters as c, k (c.href)}
                         <li>
@@ -1481,7 +1321,8 @@
                 </ol>
             </nav>
             {#if chaptersOpen}
-                <button class="pw-ed-scrim" aria-label="close" onclick={() => (chaptersOpen = false)}></button>
+                <button class="pw-ed-scrim" aria-label={t('common.close')} onclick={() => (chaptersOpen = false)}
+                ></button>
             {/if}
 
             <main class="pw-ed-main">
@@ -1521,16 +1362,7 @@
                                             aria-label={t('edit.scene_break_remove')}
                                             title={t('edit.scene_break_remove')}
                                         >
-                                            <svg
-                                                width="14"
-                                                height="14"
-                                                viewBox="0 0 24 24"
-                                                fill="none"
-                                                stroke="currentColor"
-                                                stroke-width="2"
-                                                stroke-linecap="round"
-                                                stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12" /></svg
-                                            >
+                                            <Icon name="close" class="w-4 h-4" strokeWidth={2} />
                                         </button>
                                     </div>
                                 {/if}
@@ -1553,21 +1385,9 @@
                     <footer class="pw-ed-foot">
                         <span>{plural('edit.words', words)}</span>
                         {#if chapterIdx >= 0 && outline.chapters[chapterIdx + 1]?.editable}
-                            <button
-                                class="pw-ed-next"
-                                onclick={() => openChapter(outline!.chapters[chapterIdx + 1].href)}
-                            >
-                                {outline.chapters[chapterIdx + 1].title}
-                                <svg
-                                    width="14"
-                                    height="14"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="2"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"><polyline points="9 18 15 12 9 6" /></svg
-                                >
+                            <button class="pw-btn" onclick={() => openChapter(outline!.chapters[chapterIdx + 1].href)}>
+                                <span class="pw-cut">{outline.chapters[chapterIdx + 1].title}</span>
+                                <Icon name="chevron-right" class="w-4 h-4" strokeWidth={2} />
                             </button>
                         {/if}
                     </footer>
@@ -1595,7 +1415,9 @@
         <div class="pw-ed-debug" aria-hidden="true">
             <div>{dbgEnv}</div>
             <div>{dbgVv}</div>
-            <div>caret: {dbgCaret} | B {boldOk ? 'on' : 'off'} I {italicOk ? 'on' : 'off'} log {monoOk ? 'on' : 'off'}</div>
+            <div>
+                caret: {dbgCaret} | B {boldOk ? 'on' : 'off'} I {italicOk ? 'on' : 'off'} log {monoOk ? 'on' : 'off'}
+            </div>
             {#each dbgLines as l, i (i)}<div>{l}</div>{/each}
         </div>
     {/if}
@@ -1605,20 +1427,9 @@
     .pw-ed {
         --ed-serif: 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
         --ed-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
-        /* colours: the light theme below swaps these and the app's --pw-* ones */
         --ed-ink: 255 255 255;
-        --ed-fg-rgb: 236 236 239;
-        --ed-text: #d9d9dc;
-        --ed-strong: #ececef;
-        --ed-soft: #c9c9cd;
-        --ed-hi: #fff;
-        --ed-panel: #0b0c0f;
-        --ed-raised: #16171c;
-        --ed-bar-bg: rgba(7, 8, 10, 0.92);
         --ed-mono-text: #b9c7b9;
-        --ed-accent-text: oklch(0.82 0.09 252);
         --ed-warn: #f0b76a;
-        --ed-danger: #f87171;
         --ed-del: #f2a7a7;
         --ed-del-bg: rgba(239, 68, 68, 0.14);
         --ed-ins: #b6e3c3;
@@ -1638,37 +1449,20 @@
         scrollbar-color: rgb(var(--ed-ink) / 0.14) transparent;
     }
     .pw-ed[data-theme='light'] {
-        --pw-bg: #f6f3ec;
-        --pw-fg: #1f1d1a;
-        --pw-fg-dim: rgba(40, 36, 30, 0.64);
-        --pw-fg-faint: rgba(40, 36, 30, 0.44);
-        --pw-line: rgba(40, 32, 20, 0.13);
-        --pw-line-soft: rgba(40, 32, 20, 0.09);
-        --pw-surface: rgba(40, 32, 20, 0.03);
-        --pw-accent: oklch(0.55 0.14 252);
         --ed-ink: 40 32 20;
-        --ed-fg-rgb: 31 29 26;
-        --ed-text: #2b2824;
-        --ed-strong: #17150f;
-        --ed-soft: #46423b;
-        --ed-hi: #000;
-        --ed-panel: #efebe2;
-        --ed-raised: #fffdf8;
-        --ed-bar-bg: rgba(246, 243, 236, 0.92);
         --ed-mono-text: #33573a;
-        --ed-accent-text: oklch(0.45 0.14 252);
         --ed-warn: #9a5300;
-        --ed-danger: #c02626;
         --ed-del: #9f2525;
         --ed-del-bg: rgba(220, 38, 38, 0.11);
         --ed-ins: #1b6534;
         --ed-ins-bg: rgba(22, 163, 74, 0.14);
         --ed-shadow: rgba(60, 45, 20, 0.16);
+        background: var(--page);
         color-scheme: light;
     }
     .pw-ed ::selection {
         background: color-mix(in oklch, var(--pw-accent) 38%, transparent);
-        color: var(--ed-hi);
+        color: var(--pw-fg);
     }
 
     .pw-ed-bar {
@@ -1683,47 +1477,14 @@
         height: var(--ed-bar);
         padding: env(safe-area-inset-top, 0px) calc(12px + env(safe-area-inset-right, 0px)) 0
             calc(12px + env(safe-area-inset-left, 0px));
-        background: var(--ed-bar-bg);
-        backdrop-filter: blur(10px);
-        border-bottom: 1px solid var(--pw-line);
+        background: var(--pw-deep);
     }
-    .pw-ed-icon {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        flex: none;
-        width: 36px;
-        height: 36px;
-        border-radius: 8px;
-        border: 0;
-        background: transparent;
-        color: rgb(var(--ed-fg-rgb) / 0.8);
-        cursor: pointer;
-        transition:
-            background 0.15s ease,
-            color 0.15s ease;
-    }
-    .pw-ed-icon:hover:not(:disabled) {
-        background: rgb(var(--ed-ink) / 0.07);
-        color: var(--ed-hi);
-    }
-    .pw-ed-icon:disabled {
-        opacity: 0.3;
-        cursor: default;
-    }
-    .pw-ed-icon.on {
-        background: color-mix(in oklch, var(--pw-accent) 22%, transparent);
-        color: var(--ed-accent-text);
-    }
-    .pw-ed-icon:focus-visible,
     .pw-ed-sep-x:focus-visible,
     .pw-ed-more-menu button:focus-visible,
     .pw-ed-where:focus-visible,
-    .pw-ed-toc-row:focus-visible,
-    .pw-ed-next:focus-visible,
-    .pw-ed-text-btn:focus-visible {
+    .pw-ed-toc-row:focus-visible {
         outline: 2px solid var(--pw-accent);
-        outline-offset: 2px;
+        outline-offset: -2px;
     }
 
     .pw-ed-where {
@@ -1741,10 +1502,9 @@
         cursor: default;
     }
     .pw-ed-book {
-        font-family: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
         font-weight: 600;
-        font-size: 19px;
-        letter-spacing: 0.01em;
+        font-size: 15.5px;
+        letter-spacing: -0.01em;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1792,7 +1552,7 @@
         padding: 4px;
         border-radius: 10px;
         border: 1px solid var(--pw-line);
-        background: var(--ed-raised);
+        background: var(--pw-up);
         box-shadow: 0 8px 28px var(--ed-shadow);
     }
     .pw-ed-edit-tools.is-afloat .pw-ed-more-menu {
@@ -1809,7 +1569,7 @@
         border: 0;
         border-radius: 7px;
         background: transparent;
-        color: rgb(var(--ed-fg-rgb) / 0.9);
+        color: var(--pw-fg-soft);
         font-size: 14px;
         text-align: left;
         cursor: pointer;
@@ -1820,10 +1580,6 @@
     }
     .pw-ed-more-menu button:hover:not(:disabled) {
         background: rgb(var(--ed-ink) / 0.07);
-    }
-    .pw-ed-more-menu svg {
-        flex: none;
-        width: 18px;
     }
     @media (hover: none) {
         .pw-ed-more-menu button {
@@ -1854,18 +1610,6 @@
     .pw-ed-state[data-state='conflict'] {
         color: var(--ed-warn);
     }
-    .pw-ed-text-btn {
-        height: 30px;
-        padding: 0 10px;
-        margin-right: 6px;
-        border-radius: 7px;
-        border: 1px solid color-mix(in srgb, var(--ed-warn) 35%, transparent);
-        background: transparent;
-        color: var(--ed-warn);
-        font-size: 12px;
-        cursor: pointer;
-    }
-
     .pw-ed-body {
         display: grid;
         grid-template-columns: 248px minmax(0, 1fr);
@@ -1886,10 +1630,9 @@
         scrollbar-color: rgb(var(--ed-ink) / 0.12) transparent;
     }
     .pw-ed-toc-head {
-        font-family: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
         font-weight: 600;
-        font-size: 15px;
-        letter-spacing: 0.02em;
+        margin: 0;
+        font-size: 14px;
         color: var(--pw-fg-dim);
         padding: 0 8px 10px;
     }
@@ -1909,7 +1652,7 @@
         border: 0;
         border-radius: 8px;
         background: transparent;
-        color: rgb(var(--ed-fg-rgb) / 0.78);
+        color: var(--pw-fg-soft);
         font-size: 13.5px;
         line-height: 1.35;
         text-align: left;
@@ -1921,7 +1664,7 @@
     }
     .pw-ed-toc-row.is-current {
         background: color-mix(in oklch, var(--pw-accent) 16%, transparent);
-        color: var(--ed-hi);
+        color: var(--pw-fg);
     }
     .pw-ed-toc-row:disabled {
         color: var(--pw-fg-faint);
@@ -1929,12 +1672,12 @@
     }
     .pw-ed-toc-n,
     .pw-ed-toc-words {
-        font-size: 11px;
+        font-size: 12px;
         color: var(--pw-fg-faint);
         font-variant-numeric: tabular-nums;
     }
     .pw-ed-toc-row.is-current .pw-ed-toc-n {
-        color: var(--ed-accent-text);
+        color: var(--pw-accent);
     }
     .pw-ed-toc-title {
         overflow: hidden;
@@ -1959,7 +1702,7 @@
         font-family: var(--ed-serif);
         font-size: 19px;
         line-height: 1.65;
-        color: var(--ed-text);
+        color: var(--pw-fg);
         transition: opacity 0.15s ease;
     }
     .pw-ed-page.is-busy {
@@ -1995,7 +1738,7 @@
     }
     .pw-ed-sep-x:hover {
         background: rgb(var(--ed-ink) / 0.07);
-        color: var(--ed-hi);
+        color: var(--pw-fg);
     }
     @media (hover: hover) {
         .pw-ed-sep-x {
@@ -2029,7 +1772,7 @@
         outline: none;
         white-space: pre-wrap;
         overflow-wrap: break-word;
-        caret-color: var(--ed-accent-text);
+        caret-color: var(--pw-accent);
         transition: background 0.15s ease;
         min-height: 1.65em;
     }
@@ -2047,7 +1790,7 @@
         font-size: 1.45em;
         line-height: 1.3;
         font-weight: 600;
-        color: var(--ed-strong);
+        color: var(--pw-fg);
         text-indent: 0;
         margin-top: 0.4em;
         margin-bottom: 1em;
@@ -2073,7 +1816,7 @@
     }
     .pw-ed-para.is-quote {
         padding-left: 1.6em;
-        color: var(--ed-soft);
+        color: var(--pw-fg-soft);
     }
     .pw-ed-para.is-li {
         padding-left: 1.6em;
@@ -2120,25 +1863,9 @@
         color: var(--pw-fg-faint);
         font-variant-numeric: tabular-nums;
     }
-    .pw-ed-next {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        min-height: 36px;
-        padding: 0 12px;
-        border-radius: 8px;
-        border: 1px solid var(--pw-line);
-        background: rgb(var(--ed-ink) / 0.04);
-        color: rgb(var(--ed-fg-rgb) / 0.85);
-        font-size: 13px;
-        cursor: pointer;
+    .pw-ed-foot .pw-btn {
+        min-width: 0;
         max-width: 60%;
-        overflow: hidden;
-        white-space: nowrap;
-        text-overflow: ellipsis;
-    }
-    .pw-ed-next:hover {
-        background: rgb(var(--ed-ink) / 0.08);
     }
 
     .pw-ed-empty {
@@ -2173,11 +1900,11 @@
         max-width: min(92vw, 520px);
         padding: 10px 16px;
         border-radius: 10px;
-        background: var(--ed-raised);
+        background: var(--pw-up);
         border: 1px solid var(--pw-line);
         box-shadow: 0 8px 28px var(--ed-shadow);
         font-size: 13px;
-        color: rgb(var(--ed-fg-rgb) / 0.9);
+        color: var(--pw-fg-soft);
         animation: pw-fade-up 0.2s cubic-bezier(0.2, 0.7, 0.2, 1);
     }
 
@@ -2202,8 +1929,8 @@
         }
         .pw-ed-book {
             max-width: 100%;
-            font-size: 16px;
-            line-height: 1.15;
+            font-size: 14.5px;
+            line-height: 1.3;
         }
         .pw-ed-chapter {
             max-width: 100%;
@@ -2222,10 +1949,6 @@
             overflow: hidden;
             text-overflow: ellipsis;
         }
-        .pw-ed-icon {
-            width: 40px;
-            height: 40px;
-        }
         .pw-ed-toc {
             position: fixed;
             top: var(--ed-bar);
@@ -2233,7 +1956,7 @@
             right: 0;
             z-index: 35;
             max-height: min(70dvh, 560px);
-            background: var(--ed-panel);
+            background: var(--pw-deep);
             border-right: 0;
             border-bottom: 1px solid var(--pw-line);
             box-shadow: 0 18px 40px var(--ed-shadow);
@@ -2296,7 +2019,7 @@
             gap: 2px;
             align-content: flex-start;
         }
-        .pw-ed-bar > .pw-ed-icon:first-child,
+        .pw-ed-bar > .pw-tool:first-child,
         .pw-ed-where {
             margin-top: 8px;
         }
@@ -2333,9 +2056,7 @@
         .pw-ed-more-menu {
             right: 8px;
         }
-        /* backdrop-filter would make the floating buttons position against the bar */
         .pw-ed-bar.tools-afloat {
-            backdrop-filter: none;
             background: var(--pw-bg);
         }
         .pw-ed-edit-tools.is-afloat {
@@ -2345,13 +2066,13 @@
             right: 0;
             height: 46px;
             z-index: 60;
-            background: var(--ed-panel);
+            background: var(--pw-deep);
             border-top: 1px solid var(--pw-line);
             box-shadow: 0 -4px 12px var(--ed-shadow);
         }
         .pw-ed-state {
             max-width: 84px;
-            font-size: 11px;
+            font-size: 12px;
             overflow: hidden;
             text-overflow: ellipsis;
         }
@@ -2379,7 +2100,10 @@
         padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
         background: rgba(0, 0, 0, 0.88);
         color: #9ef0a8;
-        font: 11px/1.35 ui-monospace, Menlo, monospace;
+        font:
+            11px/1.35 ui-monospace,
+            Menlo,
+            monospace;
         white-space: pre-wrap;
         word-break: break-all;
         pointer-events: none;

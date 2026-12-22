@@ -1,190 +1,173 @@
 <script lang="ts">
-    import { onDestroy, onMount } from 'svelte';
-    import { tagColor, type CountSetter } from './adminUtils';
+    import { onMount, tick } from 'svelte';
+    import ChipGroup from '#lib/components/ChipGroup.svelte';
+    import FindField from '#lib/components/FindField.svelte';
+    import Icon from '#lib/components/Icon.svelte';
+    import { t } from '#lib/i18n.svelte.ts';
+    import { LogFeed } from '#lib/logFeed.svelte.ts';
 
-    type Props = {
-        onCount?: CountSetter;
-    };
+    const ALL = '';
+    const FULL_TURN = 360;
+    /** Distance from the bottom, in pixels, at which new lines are still followed. */
+    const NEAR_END = 40;
 
-    type LogEntry = {
-        seq: number;
-        ts: string;
-        level: string;
-        tag: string;
-        msg: string;
-    };
+    const feed = new LogFeed();
+    let query = $state('');
+    let tag = $state(ALL);
+    let follow = $state(true);
+    let view = $state<HTMLElement>();
 
-    let { onCount }: Props = $props();
+    onMount(() => feed.start());
 
-    let logs = $state<LogEntry[]>([]);
-    let logsWs: WebSocket | null = null;
-    let logsAutoscroll = $state(true);
-    let logsPaused = $state(false);
-    let logsFilter = $state('');
-    let logsTagFilter = $state<string | null>(null);
-    let logsViewport: HTMLDivElement | null = $state(null);
-    let mounted = true;
-
-    const LOGS_KEEP = 4000;
-
-    onMount(() => {
-        mounted = true;
-        onCount?.(null);
-        connectLogsWs();
+    const tags = $derived.by(() => {
+        const counts = new Map<string, number>();
+        for (const entry of feed.entries) counts.set(entry.tag, (counts.get(entry.tag) ?? 0) + 1);
+        return [...counts].sort(([a], [b]) => a.localeCompare(b));
     });
-
-    onDestroy(() => {
-        mounted = false;
-        disconnectLogsWs();
-    });
-
-    function connectLogsWs() {
-        if (logsWs && logsWs.readyState !== WebSocket.CLOSED) return;
-        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const sock = new WebSocket(`${proto}//${location.host}/ws/admin/logs`);
-        logsWs = sock;
-        const lastSeqOnConnect = logs.length > 0 ? logs[logs.length - 1].seq : 0;
-
-        sock.onmessage = (ev) => {
-            if (logsPaused) return;
-            try {
-                const batch: LogEntry[] = JSON.parse(ev.data);
-                if (!Array.isArray(batch) || batch.length === 0) return;
-                const fresh = batch.filter((e) => e.seq > lastSeqOnConnect || !logs.some((l) => l.seq === e.seq));
-                if (fresh.length === 0) return;
-                const next = logs.concat(fresh);
-                if (next.length > LOGS_KEEP) next.splice(0, next.length - LOGS_KEEP);
-                logs = next;
-                if (logsAutoscroll) {
-                    queueMicrotask(() => {
-                        if (logsViewport) logsViewport.scrollTop = logsViewport.scrollHeight;
-                    });
-                }
-            } catch {}
-        };
-
-        sock.onclose = () => {
-            if (logsWs !== sock) return;
-            logsWs = null;
-            if (mounted) setTimeout(connectLogsWs, 2000);
-        };
-
-        sock.onerror = () => {
-            try {
-                sock.close();
-            } catch {}
-        };
-    }
-
-    function disconnectLogsWs() {
-        const sock = logsWs;
-        logsWs = null;
-        try {
-            sock?.close();
-        } catch {}
-    }
-
-    function clearLogs() {
-        logs = [];
-    }
-
-    const logTags = $derived.by(() => {
-        const seen = new Set<string>();
-        for (const l of logs) seen.add(l.tag);
-        return Array.from(seen).sort();
-    });
-
-    const visibleLogs = $derived.by(() => {
-        const q = logsFilter.trim().toLowerCase();
-        return logs.filter((l) => {
-            if (logsTagFilter && l.tag !== logsTagFilter) return false;
-            if (q && !l.msg.toLowerCase().includes(q) && !l.tag.toLowerCase().includes(q)) return false;
-            return true;
-        });
+    const shown = $derived.by(() => {
+        const wanted = query.trim().toLowerCase();
+        return feed.entries.filter(
+            (entry) =>
+                (tag === ALL || entry.tag === tag) &&
+                (entry.msg.toLowerCase().includes(wanted) || entry.tag.toLowerCase().includes(wanted))
+        );
     });
 
     $effect(() => {
-        if (!logsViewport) return;
-        const el = logsViewport;
-        queueMicrotask(() => {
-            el.scrollTop = el.scrollHeight;
-        });
+        void shown;
+        if (follow) void tick().then(toEnd);
     });
+
+    function toEnd() {
+        if (view) view.scrollTop = view.scrollHeight;
+    }
+
+    function onscroll() {
+        if (view) follow = view.scrollHeight - view.scrollTop - view.clientHeight < NEAR_END;
+    }
+
+    /** A steady color for each tag. */
+    function hueOf(name: string): number {
+        let hash = 0;
+        for (const char of name) hash = ((hash << 5) - hash + char.charCodeAt(0)) | 0;
+        return Math.abs(hash) % FULL_TURN;
+    }
 </script>
 
-<div class="space-y-3">
-    <div class="flex items-center gap-2 flex-wrap">
-        <input
-            bind:value={logsFilter}
-            placeholder="search msg or tag..."
-            class="
-                flex-1 min-w-[140px] bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-sm text-white
-                outline-none focus:border-primary-500 font-mono
-            "
-            autocomplete="off"
-        />
-        <button
-            onclick={() => (logsPaused = !logsPaused)}
-            class="px-3 py-1.5 rounded text-xs font-medium {logsPaused
-                ? 'bg-red-500/20 text-red-300 border border-red-500/40'
-                : 'bg-gray-800 text-gray-300 border border-gray-700'}"
-        >
-            {logsPaused ? 'paused' : 'live'}
+<div class="pw-list-head">
+    <FindField wide bind:value={query} label={t('admin.logs.search')} />
+    <span class="pw-list-tools">
+        <button class="pw-btn" aria-pressed={feed.paused} onclick={() => (feed.paused = !feed.paused)}>
+            <Icon name={feed.paused ? 'play' : 'pause'} class="w-[18px] h-[18px]" />
+            {t(feed.paused ? 'admin.logs.resume' : 'admin.logs.pause')}
         </button>
-        <button
-            onclick={() => (logsAutoscroll = !logsAutoscroll)}
-            class="px-3 py-1.5 rounded text-xs font-medium {logsAutoscroll
-                ? 'bg-primary-500/20 text-primary-300 border border-primary-500/40'
-                : 'bg-gray-800 text-gray-300 border border-gray-700'}"
-        >
-            autoscroll
+        <button class="pw-btn" onclick={() => feed.clear()} disabled={feed.entries.length === 0}>
+            <Icon name="trash" class="w-[18px] h-[18px]" />{t('admin.logs.clear')}
         </button>
-        <button
-            onclick={clearLogs}
-            class="px-3 py-1.5 rounded text-xs font-medium bg-gray-800 text-gray-300 border border-gray-700 hover:bg-gray-700"
-        >
-            clear
-        </button>
-    </div>
+    </span>
+</div>
 
-    <div class="flex items-center gap-1.5 flex-wrap text-xs">
-        <button
-            onclick={() => (logsTagFilter = null)}
-            class="px-2 py-0.5 rounded {logsTagFilter === null
-                ? 'bg-white/15 text-white'
-                : 'bg-gray-800/60 text-gray-400 hover:text-gray-200'}"
-        >
-            all <span class="opacity-60">({logs.length})</span>
-        </button>
-        {#each logTags as tag}
-            {@const n = logs.filter((l) => l.tag === tag).length}
-            <button
-                onclick={() => (logsTagFilter = tag === logsTagFilter ? null : tag)}
-                class="px-2 py-0.5 rounded font-mono {logsTagFilter === tag
-                    ? 'bg-white/15 text-white'
-                    : 'bg-gray-800/60 hover:bg-gray-800'}"
-                style:color={logsTagFilter === tag ? '' : tagColor(tag)}
-            >
-                {tag} <span class="opacity-60">({n})</span>
-            </button>
+{#if tags.length > 1}
+    <div class="tags">
+        <ChipGroup
+            bind:value={tag}
+            label={t('admin.logs.source')}
+            options={[
+                { value: ALL, label: t('live.filter.all'), count: feed.entries.length },
+                ...tags.map(([name, count]) => ({ value: name, label: name, count }))
+            ]}
+        />
+    </div>
+{/if}
+
+<div class="frame">
+    <div class="view" bind:this={view} {onscroll}>
+        {#each shown as entry (entry.seq)}
+            <p class:error={entry.level === 'error'}>
+                <time>{entry.ts}</time>
+                <b style:--hue={hueOf(entry.tag)}>{entry.tag}</b>
+                <span>{entry.msg}</span>
+            </p>
+        {:else}
+            <p class="none">
+                {feed.entries.length > 0
+                    ? t('common.none_match')
+                    : t(feed.connected ? 'admin.logs.none' : 'admin.logs.connecting')}
+            </p>
         {/each}
     </div>
-
-    <div
-        bind:this={logsViewport}
-        class="bg-black/60 border border-gray-800 rounded-lg overflow-auto font-mono text-[12px] leading-relaxed p-3"
-        style="height: calc(100vh - 280px); min-height: 320px;"
-    >
-        {#if visibleLogs.length === 0}
-            <div class="text-gray-600 italic">{logs.length === 0 ? 'connecting...' : 'no entries match filter'}</div>
-        {:else}
-            {#each visibleLogs as l (l.seq)}
-                <div class="flex gap-2 hover:bg-white/[0.02] -mx-3 px-3">
-                    <span class="text-gray-600 select-none flex-shrink-0">{l.ts}</span>
-                    <span class="flex-shrink-0 select-none" style:color={tagColor(l.tag)}>[{l.tag}]</span>
-                    <span class={l.level === 'error' ? 'text-red-300' : 'text-gray-200'}>{l.msg}</span>
-                </div>
-            {/each}
-        {/if}
-    </div>
+    {#if !follow}
+        <button
+            class="pw-btn end"
+            onclick={() => {
+                follow = true;
+                toEnd();
+            }}
+        >
+            <Icon name="chevron-down" class="w-4 h-4" strokeWidth={2.2} />{t('admin.logs.newest')}
+        </button>
+    {/if}
 </div>
+
+<style>
+    .tags {
+        margin-bottom: 14px;
+    }
+    .frame {
+        position: relative;
+    }
+    .view {
+        height: max(320px, calc(100dvh - 270px));
+        padding: 12px 16px;
+        overflow: auto;
+        border-radius: 10px;
+        background: var(--pw-deep);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.65;
+    }
+    p {
+        display: flex;
+        gap: 12px;
+        margin: 0;
+        color: var(--pw-fg-soft);
+    }
+    time {
+        flex: none;
+        color: var(--pw-fg-faint);
+    }
+    b {
+        flex: none;
+        min-width: 72px;
+        color: oklch(0.8 0.11 var(--hue));
+        font-weight: 500;
+    }
+    span {
+        overflow-wrap: anywhere;
+    }
+    .error span {
+        color: var(--pw-danger);
+    }
+    .none {
+        color: var(--pw-fg-dim);
+    }
+    .end {
+        position: absolute;
+        right: 16px;
+        bottom: 16px;
+        box-shadow: 0 10px 26px -8px rgb(0 0 0 / 0.7);
+    }
+    @media (max-width: 640px) {
+        p {
+            flex-wrap: wrap;
+            gap: 0 10px;
+            padding: 5px 0;
+        }
+        b {
+            min-width: 0;
+        }
+        .view span {
+            flex-basis: 100%;
+        }
+    }
+</style>

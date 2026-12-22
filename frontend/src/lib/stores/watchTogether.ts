@@ -1,4 +1,4 @@
-import { writable, get } from 'svelte/store';
+import { writable } from 'svelte/store';
 
 export type ChatMessage = {
     user: string;
@@ -225,16 +225,3 @@ export const sendChat = (msg: string) => {
     if (!msg.trim()) return;
     sendRaw({ type: 'Chat', name: myName, message: msg.trim() });
 };
-
-export async function createSession(mediaId: string, episodeId?: string): Promise<string> {
-    const r = await fetch('/api/party', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ media_id: mediaId, episode_id: episodeId ?? null })
-    });
-    if (!r.ok) throw new Error('party create failed');
-    const j = await r.json();
-    void get(watchTogether);
-    return j.code as string;
-}

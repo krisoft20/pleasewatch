@@ -11,6 +11,8 @@ import {
 
 export type Lang = Lang_legacy;
 export const LANGS = LANGS_legacy;
+/** ISO 639-1 codes of the interface languages. */
+export const UI_LANGS = LANGS.map((l) => l.code.toLowerCase());
 export const subLangCode = subLangCode_legacy;
 export const flagEmoji = flagEmoji_legacy;
 

@@ -1,17 +1,15 @@
 <script lang="ts">
     import { onMount } from 'svelte';
-    import { api, type CollectionItem, type CollectionKind, type CollectionStatus } from '#lib/api.ts';
+    import { page } from '$app/state';
+    import { api, type CollectionItem, type CollectionStatus } from '#lib/api.ts';
+    import { explain } from '#lib/errors.ts';
     import { t } from '#lib/i18n.svelte.ts';
+    import { countKinds } from '#lib/mediaKind.ts';
+    import { currentKind } from '#lib/nav.ts';
+    import { desk } from '#lib/viewport.svelte.ts';
     import CollectionCard, { type CollectionCardItem } from './CollectionCard.svelte';
-
-    type Filter = 'all' | CollectionKind;
-
-    const filters: { key: Filter; label: string }[] = [
-        { key: 'all', label: 'collection.filter.all' },
-        { key: 'movie', label: 'collection.filter.movies' },
-        { key: 'tv', label: 'collection.filter.series' },
-        { key: 'anime', label: 'collection.filter.anime' }
-    ];
+    import EmptyState from './EmptyState.svelte';
+    import KindChips from './KindChips.svelte';
 
     const shelves: { status: CollectionStatus; label: string }[] = [
         { status: 'in_progress', label: 'collection.in_progress' },
@@ -21,7 +19,6 @@
 
     let items = $state<CollectionCardItem[]>([]);
     let loaded = $state(false);
-    let filter = $state<Filter>('all');
     let busyKey = $state<string | null>(null);
     let notice = $state('');
 
@@ -37,9 +34,10 @@
             .finally(() => (loaded = true));
     });
 
-    const visible = $derived(filter === 'all' ? items : items.filter((item) => item.kind === filter));
+    const kind = $derived(currentKind(page.url));
+    const visible = $derived(kind ? items.filter((item) => item.kind === kind) : items);
     const showcase = $derived(
-        [...items.filter((item) => item.showcased && item.status === 'completed')].sort(byRecent)
+        [...visible.filter((item) => item.showcased && item.status === 'completed')].sort(byRecent)
     );
 
     function normalizeMedia(item: CollectionItem): CollectionCardItem {
@@ -67,10 +65,6 @@
         return visible.filter((item) => item.status === status).sort(byRecent);
     }
 
-    function filterCount(kind: Filter): number {
-        return kind === 'all' ? items.length : items.filter((item) => item.kind === kind).length;
-    }
-
     async function toggleShowcase(item: CollectionCardItem) {
         if (busyKey) return;
         busyKey = item.key;
@@ -82,11 +76,7 @@
             });
             items = items.map((row) => (row.key === item.key ? normalizeMedia(saved) : row));
         } catch (e) {
-            const message = e instanceof Error ? e.message : '';
-            notice =
-                message.includes('five') || message.includes('5')
-                    ? t('collection.error.showcase_full')
-                    : t('collection.error.update');
+            notice = explain(e, t('collection.error.update'));
         } finally {
             busyKey = null;
         }
@@ -102,29 +92,14 @@
 {/snippet}
 
 {#if !loaded}
-    <section class="pw-section pw-empty">
-        <div class="pw-empty-card"><div class="pw-empty-tag">{t('lib.loading')}</div></div>
-    </section>
+    <EmptyState loading />
 {:else}
     <main class="pw-section collection">
         <div class="collection-head">
             <h1>{t('collection.title')}<span>{items.length}</span></h1>
         </div>
 
-        <div class="pw-chiprow" aria-label={t('collection.filter.label')}>
-            {#each filters as option (option.key)}
-                <button
-                    class:is-active={filter === option.key}
-                    class="pw-chip"
-                    type="button"
-                    aria-pressed={filter === option.key}
-                    onclick={() => (filter = option.key)}
-                >
-                    {t(option.label)}
-                    <span class="pw-chip-n">{filterCount(option.key)}</span>
-                </button>
-            {/each}
-        </div>
+        {#if !desk.current}<KindChips counts={countKinds(items.map((item) => item.kind))} />{/if}
 
         {#if notice}
             <div class="collection-notice" role="status">{notice}</div>
@@ -189,7 +164,7 @@
         gap: 10px;
         margin: 0;
         color: #f4f4f6;
-        font-size: 26px;
+        font-size: 24px;
         font-weight: 600;
         letter-spacing: -0.025em;
     }
@@ -207,8 +182,8 @@
 
     .collection-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-        gap: 20px 14px;
+        grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+        gap: 20px 12px;
     }
 
     .collection-notice {
@@ -236,11 +211,6 @@
         line-height: 1.5;
     }
 
-    button:focus-visible {
-        outline: 2px solid var(--pw-accent);
-        outline-offset: 3px;
-    }
-
     @media (max-width: 640px) {
         .collection {
             padding-top: 4px;
@@ -250,20 +220,9 @@
             font-size: 23px;
         }
 
-        .pw-chiprow {
-            flex-wrap: nowrap;
-            overflow-x: auto;
-            padding-bottom: 2px;
-            scrollbar-width: none;
-        }
-
-        .pw-chiprow::-webkit-scrollbar {
-            display: none;
-        }
-
         .collection-grid {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 20px 12px;
+            grid-template-columns: repeat(auto-fill, minmax(min(104px, 30%), 1fr));
+            gap: 16px 10px;
         }
     }
 </style>

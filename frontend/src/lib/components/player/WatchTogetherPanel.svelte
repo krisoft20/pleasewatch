@@ -1,33 +1,34 @@
 <script lang="ts">
-    import { fly, fade } from 'svelte/transition';
-    import { cubicOut } from 'svelte/easing';
-    import { t } from '#lib/i18n.ts';
-    import { watchTogether, sendWaitMode, type ChatMessage } from '#lib/stores/watchTogether.ts';
+    import { fly } from 'svelte/transition';
+    import CopyButton from '#lib/components/CopyButton.svelte';
+    import Dialog from '#lib/components/Dialog.svelte';
+    import FloatPanel from '#lib/components/FloatPanel.svelte';
+    import { plural, t } from '#lib/i18n.svelte.ts';
+    import { MOTION } from '#lib/motion.ts';
+    import { sendWaitMode, watchTogether, type ChatMessage } from '#lib/stores/watchTogether.ts';
     import Icon from '../Icon.svelte';
+    import ToggleRow from './ToggleRow.svelte';
+
+    /** Messages drawn over the picture on a phone. */
+    const RECENT = 4;
 
     let {
         isMobile,
-        controlsVisible,
-        showSettings,
-        showSubtitlePicker,
-        showEpisodeDrawer,
+        quiet,
         kbOffset,
-        showChat = $bindable(false),
-        chatInput = $bindable(''),
+        showChat,
+        chatInput = $bindable(),
         chatToasts,
         shareCode,
-        showShareModal = $bindable(false),
+        showShareModal = $bindable(),
         chatScrollEl = $bindable(),
         chatInputEl = $bindable(),
-        onOpenChat,
-        onSendChat,
-        onCopyShareLink
+        onToggleChat,
+        onSendChat
     }: {
         isMobile: boolean;
-        controlsVisible: boolean;
-        showSettings: boolean;
-        showSubtitlePicker: boolean;
-        showEpisodeDrawer: boolean;
+        /** Controls and panels are hidden, so the chat button is drawn in the corner. */
+        quiet: boolean;
         kbOffset: number;
         showChat: boolean;
         chatInput: string;
@@ -36,223 +37,266 @@
         showShareModal: boolean;
         chatScrollEl?: HTMLDivElement;
         chatInputEl?: HTMLInputElement;
-        onOpenChat: () => void;
+        onToggleChat: () => void;
         onSendChat: () => void;
-        onCopyShareLink: () => void;
     } = $props();
 
-    const origin = $derived(typeof window !== 'undefined' ? window.location.origin : '');
+    const link = $derived(`${location.origin}/party/${shareCode}`);
 </script>
 
-{#snippet waitToggle()}
-    <button
-        type="button"
-        role="switch"
-        aria-checked={$watchTogether.wait}
-        onclick={() => sendWaitMode(!$watchTogether.wait)}
-        class="flex items-center gap-2 text-[12px] text-gray-400 hover:text-white transition-colors"
+{#snippet message(msg: ChatMessage)}<b>{msg.name}</b> {msg.message}{/snippet}
+
+{#snippet writer()}
+    <form
+        class="writer"
+        onsubmit={(e) => {
+            e.preventDefault();
+            onSendChat();
+        }}
     >
-        <span
-            class="relative w-7 h-4 rounded-full transition-colors {$watchTogether.wait
-                ? 'bg-green-500'
-                : 'bg-white/15'}"
-        >
-            <span
-                class="absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform {$watchTogether.wait
-                    ? 'translate-x-3'
-                    : ''}"
-            ></span>
-        </span>
-        {$t('player.wait_for_all')}
-    </button>
+        <input
+            bind:this={chatInputEl}
+            type="text"
+            bind:value={chatInput}
+            placeholder={t('player.type_a_message')}
+            aria-label={t('player.type_a_message')}
+        />
+        <button class="pw-mini send" aria-label={t('player.send')} title={t('player.send')}>
+            <Icon name="send" class="w-[17px] h-[17px]" />
+        </button>
+    </form>
 {/snippet}
 
-{#if $watchTogether.active && !controlsVisible && !showChat && !showSettings && !showSubtitlePicker && !showEpisodeDrawer}
-    <button class="pw-chat-corner" onclick={onOpenChat} aria-label="open chat" type="button">
-        <Icon name="chat-round" class="w-5 h-5" />
-        {#if chatToasts.length > 0}
-            <span class="pw-chat-corner-dot"></span>
-        {/if}
+{#snippet waitToggle()}
+    <ToggleRow
+        icon="hourglass"
+        label={t('player.wait_for_all')}
+        desc={t('player.wait_for_all.desc')}
+        value={$watchTogether.wait}
+        onChange={() => sendWaitMode(!$watchTogether.wait)}
+    />
+{/snippet}
+
+{#if $watchTogether.active && quiet}
+    <button class="corner" onclick={onToggleChat} aria-label={t('player.chat')} title={t('player.chat')}>
+        <Icon name="chat" class="w-5 h-5" />
+        {#if chatToasts.length > 0}<i></i>{/if}
     </button>
 {/if}
 
 {#if chatToasts.length > 0 && !showChat && !isMobile}
-    <div class="absolute bottom-28 sm:bottom-36 right-4 z-[25] flex flex-col gap-1.5 pointer-events-none max-w-[260px]">
+    <div class="toasts">
         {#each chatToasts as toast (toast.time)}
-            <button
-                type="button"
-                class="pw-chat-toast bg-black/65 backdrop-blur-sm rounded-xl px-3 py-1.5 pointer-events-auto cursor-pointer text-left"
-                onclick={onOpenChat}
-            >
-                <span class="text-green-400 text-xs font-semibold">{toast.name}</span>
-                <span class="text-white text-xs ml-1">{toast.message}</span>
+            <button class="bubble" onclick={onToggleChat} transition:fly={{ y: MOTION.rise, duration: MOTION.medium }}>
+                {@render message(toast)}
             </button>
         {/each}
     </div>
 {/if}
 
-{#if showChat}
-    {#if isMobile}
-        {@const recent = $watchTogether.messages.slice(-4)}
-        <div class="fixed left-0 right-0 z-50 px-3 pointer-events-none" style="bottom: {kbOffset + 8}px;">
-            {#if recent.length > 0}
-                <div class="flex flex-col gap-1 mb-2 pointer-events-none">
-                    {#each recent as msg, i (msg.time)}
-                        <div
-                            class="self-start max-w-[80%] bg-black/55 backdrop-blur-sm rounded-xl px-2.5 py-1 text-[13px] leading-tight"
-                            style="opacity: {0.55 + (i / Math.max(recent.length - 1, 1)) * 0.45};"
-                        >
-                            <span class="text-green-400 font-semibold">{msg.name}</span>
-                            <span class="text-white/90 ml-1">{msg.message}</span>
-                        </div>
-                    {/each}
-                </div>
-            {/if}
-            <div
-                class="pointer-events-auto flex items-center gap-2 bg-black/55 backdrop-blur-md rounded-full pl-4 pr-1.5 py-1 ring-1 ring-white/10"
-                in:fly={{ y: 20, duration: 200, easing: cubicOut }}
-                out:fly={{ y: 20, duration: 150 }}
-            >
-                <input
-                    bind:this={chatInputEl}
-                    type="text"
-                    bind:value={chatInput}
-                    placeholder={$t('player.type_a_message')}
-                    class="!flex-1 !bg-transparent !border-0 !p-0 !py-1.5 !text-sm !text-white placeholder:!text-white/40 !ring-0 focus:!ring-0 focus:!outline-none"
-                    onkeydown={(e) => {
-                        if (e.key === 'Enter') onSendChat();
-                    }}
-                />
-                <button
-                    onclick={onSendChat}
-                    class="w-8 h-8 bg-green-500 active:bg-green-400 rounded-full flex items-center justify-center flex-shrink-0"
-                    aria-label="send"
-                >
-                    <Icon name="send" class="w-3.5 h-3.5 text-white" />
-                </button>
-                <button
-                    onclick={() => {
-                        showChat = false;
-                    }}
-                    class="w-8 h-8 flex items-center justify-center flex-shrink-0 text-white/70 active:text-white"
-                    aria-label="close chat"
-                >
-                    <Icon name="close" class="w-4 h-4" />
-                </button>
-            </div>
-        </div>
-    {:else}
-        <button
-            type="button"
-            aria-label="close chat"
-            class="absolute inset-0 z-30 bg-transparent border-0 p-0"
-            onclick={() => {
-                showChat = false;
-            }}
-        ></button>
-        <div in:fly={{ y: 8, duration: 200, easing: cubicOut }} class="absolute z-40 bottom-24 right-10 w-80">
-            <div
-                class="bg-black/60 backdrop-blur-2xl rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.6)] ring-1 ring-white/10 overflow-hidden flex flex-col max-h-[55vh]"
-            >
-                <div class="bg-white/5 flex items-center justify-between px-4 pt-3 pb-2.5">
-                    <div class="flex items-center gap-2">
-                        <Icon name="chat-round" class="w-4 h-4 text-gray-400" />
-                        <h3 class="text-white text-[13px] font-semibold">{$t('player.chat')}</h3>
-                        <div class="flex items-center gap-1 ml-1">
-                            <div class="w-1.5 h-1.5 bg-green-400 rounded-full animate-pulse"></div>
-                            <span class="text-green-400 text-[11px]">{$watchTogether.participants}</span>
-                        </div>
-                    </div>
-                    <button
-                        onclick={() => {
-                            showChat = false;
-                        }}
-                        class="text-gray-500 hover:text-white transition-colors"
-                    >
-                        <Icon name="close" class="w-4 h-4" />
-                    </button>
-                </div>
-                <div
-                    bind:this={chatScrollEl}
-                    class="flex-1 overflow-y-auto px-3 py-2.5 space-y-1 scrollbar-hide"
-                    style="min-height: 100px;"
-                >
-                    {#each $watchTogether.messages as msg (msg.time)}
-                        <div class="text-[13px] leading-snug {Date.now() - msg.time > 30000 ? 'opacity-50' : ''}">
-                            <span class="text-green-400 font-semibold">{msg.name}</span>
-                            <span class="text-white/90 ml-1.5">{msg.message}</span>
-                        </div>
-                    {/each}
-                    {#if $watchTogether.messages.length === 0}
-                        <p class="text-gray-500 text-xs text-center py-6">{$t('player.no_messages_yet')}</p>
-                    {/if}
-                </div>
-                <div class="px-2.5 pb-2.5 pt-2 border-t border-white/5">
-                    <div class="px-1 pb-2">{@render waitToggle()}</div>
-                    <div class="flex items-center gap-2">
-                        <input
-                            bind:this={chatInputEl}
-                            type="text"
-                            bind:value={chatInput}
-                            placeholder={$t('player.type_a_message')}
-                            class="!flex-1 !bg-white/5 !border-white/10 !rounded-lg !px-3 !py-2 !text-[13px]"
-                            onkeydown={(e) => {
-                                if (e.key === 'Enter') onSendChat();
-                            }}
-                        />
-                        <button
-                            onclick={onSendChat}
-                            class="w-8 h-8 bg-green-500 hover:bg-green-400 rounded-lg flex items-center justify-center flex-shrink-0 transition-colors"
-                            aria-label="send"
-                        >
-                            <Icon name="send" class="w-4 h-4 text-white" />
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    {/if}
-{/if}
-
-{#if showShareModal}
-    <div class="absolute inset-0 z-[60] flex items-center justify-center" transition:fade={{ duration: 200 }}>
-        <button
-            type="button"
-            aria-label="close share modal"
-            class="absolute inset-0 bg-black/70 border-0 p-0"
-            onclick={() => {
-                showShareModal = false;
-            }}
-        ></button>
-        <div class="relative bg-gray-900 border border-gray-700 rounded-2xl p-6 max-w-sm mx-4 shadow-2xl">
-            <h3 class="text-white text-lg font-bold mb-2">
-                {$t('player.watch_together')}
-            </h3>
-            <p class="text-gray-400 text-sm mb-4">
-                {$t('player.share_link_with_friends')}
-            </p>
-            <div class="flex items-center gap-2 bg-gray-800 rounded-lg p-3 mb-4">
-                <span class="text-white text-sm font-mono flex-1 truncate">{origin}/party/{shareCode}</span>
-                <button
-                    onclick={onCopyShareLink}
-                    class="bg-primary-600 hover:bg-primary-500 text-white text-sm px-3 py-1.5 rounded-lg flex-shrink-0 transition-colors"
-                >
-                    {$t('player.copy')}
-                </button>
-            </div>
-            <div class="flex items-center gap-2 text-sm text-gray-400 mb-4">
-                <div class="w-2 h-2 bg-green-400 rounded-full animate-pulse"></div>
-                <span>{$watchTogether.participants} watching</span>
-            </div>
-            <div class="mb-4">{@render waitToggle()}</div>
-            <button
-                onclick={() => {
-                    showShareModal = false;
-                }}
-                class="w-full bg-gray-800 hover:bg-gray-700 text-white py-2.5 rounded-lg transition-colors text-sm font-medium"
-            >
-                Done
+{#if showChat && isMobile}
+    <div class="over" style:bottom="{kbOffset}px" transition:fly={{ y: MOTION.rise * 2, duration: MOTION.medium }}>
+        {#each $watchTogether.messages.slice(-RECENT) as msg (msg.time)}
+            <p class="bubble">{@render message(msg)}</p>
+        {/each}
+        <div class="line">
+            {@render writer()}
+            <button class="pw-mini" onclick={onToggleChat} aria-label={t('common.close')}>
+                <Icon name="close" class="w-[18px] h-[18px]" strokeWidth={2} />
             </button>
         </div>
     </div>
+{:else if showChat}
+    <FloatPanel
+        title="{t('player.chat')} · {plural('player.watching', $watchTogether.participants)}"
+        place="bottom"
+        rows
+        onClose={onToggleChat}
+        footer={writer}
+    >
+        {@render waitToggle()}
+        <div class="messages" bind:this={chatScrollEl}>
+            {#each $watchTogether.messages as msg (msg.time)}
+                <p>{@render message(msg)}</p>
+            {:else}
+                <p class="none">{t('player.no_messages_yet')}</p>
+            {/each}
+        </div>
+    </FloatPanel>
 {/if}
+
+{#if showShareModal}
+    <Dialog title={t('player.watch_together')} width={460} onClose={() => (showShareModal = false)}>
+        <div class="invite">
+            <p>{t('player.share_link_with_friends')}</p>
+            <div class="link">
+                <code>{link}</code>
+                <CopyButton text={link} />
+            </div>
+            <div class="wait">{@render waitToggle()}</div>
+            <p class="here"><i></i>{plural('player.watching', $watchTogether.participants)}</p>
+        </div>
+    </Dialog>
+{/if}
+
+<style>
+    b {
+        color: var(--pw-ok);
+        font-weight: 600;
+    }
+    p {
+        margin: 0;
+    }
+    i {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--pw-ok);
+    }
+    .corner {
+        position: absolute;
+        z-index: 26;
+        right: 16px;
+        bottom: 32px;
+        display: grid;
+        width: 42px;
+        height: 42px;
+        place-items: center;
+        border: 0;
+        border-radius: 50%;
+        background: rgb(16 18 20 / 0.6);
+        color: var(--pw-fg-soft);
+        opacity: 0.7;
+        cursor: pointer;
+    }
+    .corner:hover {
+        opacity: 1;
+    }
+    .corner i {
+        position: absolute;
+        top: 4px;
+        right: 4px;
+    }
+    .toasts {
+        position: absolute;
+        z-index: 25;
+        right: 32px;
+        bottom: 128px;
+        display: grid;
+        justify-items: end;
+        gap: 6px;
+        max-width: 280px;
+    }
+    .bubble {
+        padding: 7px 12px;
+        border: 0;
+        border-radius: 12px;
+        background: rgb(16 18 20 / 0.78);
+        color: var(--pw-fg);
+        font: inherit;
+        font-size: 14px;
+        line-height: 1.35;
+        text-align: left;
+        overflow-wrap: anywhere;
+    }
+    .over {
+        position: fixed;
+        z-index: 50;
+        right: 0;
+        left: 0;
+        display: grid;
+        justify-items: start;
+        gap: 5px;
+        padding: 0 12px calc(12px + env(safe-area-inset-bottom));
+        pointer-events: none;
+    }
+    .line {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        padding: 5px;
+        border-radius: 14px;
+        background: var(--pw-bg);
+        pointer-events: auto;
+    }
+    .writer {
+        display: flex;
+        flex: 1;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+    }
+    input {
+        flex: 1;
+        min-width: 0;
+        height: 38px;
+        padding: 0 12px;
+        border: 0;
+        border-radius: 9px;
+        outline: 0;
+        background: var(--pw-up);
+        color: var(--pw-fg);
+        font: inherit;
+        font-size: 15px;
+    }
+    input::placeholder {
+        color: var(--pw-fg-faint);
+    }
+    input:focus {
+        box-shadow: inset 0 0 0 2px var(--pw-accent);
+    }
+    .send {
+        width: 38px;
+        height: 38px;
+        background: var(--pw-accent);
+        color: var(--pw-on-accent);
+    }
+    .messages {
+        display: grid;
+        align-content: end;
+        gap: 7px;
+        min-height: 160px;
+        padding: 10px;
+        font-size: 14px;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+    }
+    .none {
+        align-self: center;
+        color: var(--pw-fg-dim);
+        text-align: center;
+    }
+    .invite {
+        display: grid;
+        gap: 14px;
+        color: var(--pw-fg-soft);
+        font-size: 14.5px;
+    }
+    .link {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 6px 6px 14px;
+        border-radius: 9px;
+        background: var(--pw-bg);
+    }
+    code {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        font-size: 13.5px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .wait {
+        margin: 0 -10px;
+    }
+    .here {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        color: var(--pw-fg-dim);
+        font-size: 13.5px;
+    }
+</style>

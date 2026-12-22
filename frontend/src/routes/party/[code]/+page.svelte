@@ -1,81 +1,58 @@
 <script lang="ts">
-    import { onMount, tick } from 'svelte';
-    import { page } from '$app/state';
+    import { onMount } from 'svelte';
     import { goto } from '$app/navigation';
-    import { api, type PartyInfo, type MediaSubtitle } from '#lib/api.ts';
-    import { joinSession, leaveSession, setRemoteCallbacks, watchTogether } from '#lib/stores/watchTogether.ts';
+    import { page } from '$app/state';
+    import { api, type MediaSubtitle, type PartyInfo } from '#lib/api.ts';
+    import EntryPage from '#lib/components/EntryPage.svelte';
     import Player from '#lib/components/Player.svelte';
+    import PlayerWait from '#lib/components/player/PlayerWait.svelte';
+    import { episodeCode } from '#lib/episodeCode.ts';
+    import { plural, t } from '#lib/i18n.svelte.ts';
+    import { joinSession, leaveSession, setRemoteCallbacks, watchTogether } from '#lib/stores/watchTogether.ts';
+    import { progressSaver } from '#lib/watchProgress.ts';
+
+    const NAME_KEY = 'party-name';
 
     const code = $derived(page.params.code ?? '');
 
     let info = $state<PartyInfo | null>(null);
     let subs = $state<MediaSubtitle[]>([]);
     let name = $state('');
-    let nameInput = $state<HTMLInputElement>();
     let joined = $state(false);
     let loading = $state(true);
-    let err = $state('');
+    let error = $state('');
+
+    async function load() {
+        info = await api.partyInfo(code);
+        subs = await api.partySubs(code).catch(() => subs);
+    }
 
     onMount(async () => {
         try {
-            info = await api.partyInfo(code);
+            await load();
         } catch {
-            err = 'session not found or expired';
+            error = t('party.error.gone');
             loading = false;
             return;
         }
-        try {
-            const r = await fetch(`/api/party/${code}/subs`);
-            if (r.ok) subs = await r.json();
-        } catch {}
         const me = await api.me().catch(() => null);
-        if (me?.username) {
-            name = me.username;
-            loading = false;
-            join();
-            return;
-        }
-        name = localStorage.getItem('party-name') || '';
+        name = me?.username ?? localStorage.getItem(NAME_KEY) ?? '';
         loading = false;
-        await tick();
-        nameInput?.focus();
+        if (me?.username) join();
     });
 
-    function join() {
-        const n = name.trim() || 'Guest';
-        try {
-            localStorage.setItem('party-name', n);
-        } catch {}
-        joinSession(code, n, false);
+    function join(event?: SubmitEvent) {
+        event?.preventDefault();
+        const shown = name.trim() || t('party.guest');
+        localStorage.setItem(NAME_KEY, shown);
+        joinSession(code, shown, false);
         joined = true;
         setRemoteCallbacks({
-            onEpisodeSwitch: async (_ep) => {
-                try {
-                    info = await api.partyInfo(code);
-                    const r = await fetch(`/api/party/${code}/subs`);
-                    if (r.ok) subs = await r.json();
-                } catch {}
-            }
+            onEpisodeSwitch: () => load().catch((e) => console.error('[party] the new episode could not be loaded', e))
         });
     }
 
-    let lastSavedPos = 0;
-    let lastSavedAt = 0;
-    function onProgress(position: number, duration: number) {
-        if (!info || duration <= 0) return;
-        const now = Date.now();
-        const moved = Math.abs(position - lastSavedPos) > 5;
-        const due = now - lastSavedAt > 10_000;
-        if (!moved && !due) return;
-        lastSavedPos = position;
-        lastSavedAt = now;
-        api.saveProgress({
-            media_id: info.media_id,
-            episode_id: info.episode_id,
-            position: Math.floor(position),
-            duration: Math.floor(duration)
-        }).catch(() => {});
-    }
+    const onProgress = progressSaver(() => info && { media_id: info.media_id, episode_id: info.episode_id });
 
     function back() {
         leaveSession();
@@ -83,84 +60,34 @@
         else goto('/');
     }
 
-    const playerLabel = $derived.by(() => {
-        if (!info) return null;
-        if (info.episode_season != null && info.episode_number != null) {
-            return (
-                `S${String(info.episode_season).padStart(2, '0')}E${String(info.episode_number).padStart(2, '0')}` +
-                (info.episode_title ? ` - ${info.episode_title}` : '')
-            );
-        }
-        return null;
-    });
-
-    const pageTitle = $derived.by(() => {
-        if (!info) return 'party';
-        if (info.episode_season != null && info.episode_number != null) {
-            const head = `S${String(info.episode_season).padStart(2, '0')}E${String(info.episode_number).padStart(2, '0')}`;
-            return `${head} - ${info.media_title} - party`;
-        }
-        return `${info.media_title} - party`;
-    });
+    const episode = $derived(
+        info?.episode_season != null && info.episode_number != null
+            ? episodeCode(info.episode_season, info.episode_number)
+            : null
+    );
+    const playerLabel = $derived(episode && [episode, info?.episode_title].filter(Boolean).join(' - '));
+    const pageTitle = $derived([episode, info?.media_title ?? t('party.title')].filter(Boolean).join(' - '));
 </script>
 
 <svelte:head><title>{pageTitle} - pleasewatch</title></svelte:head>
 
-{#if loading}
-    <div class="fixed inset-0 z-[300] bg-black flex items-center justify-center">
-        <div class="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-white"></div>
-    </div>
-{:else if err}
-    <div class="fixed inset-0 z-[300] bg-black flex items-center justify-center text-white">
-        <div class="text-center">
-            <p class="text-sm text-gray-300 mb-4">{err}</p>
-            <button class="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-sm" onclick={back}>back</button>
-        </div>
-    </div>
-{:else if !joined && info}
-    <div class="pw-shell">
-        <div class="pw-mesh"></div>
-        <div class="pw-grain"></div>
-        <div class="pw-vignette"></div>
-
-        <div class="pw-stage">
-            <div class="pw-pending">
-                <div>
-                    <div class="pw-eyebrow"><span>›</span> watch together</div>
-                    <h2 class="pw-h2-lg" style="margin-top: 8px;">{info.media_title}</h2>
-                    {#if playerLabel}
-                        <p class="pw-sub">{playerLabel}</p>
-                    {/if}
-                </div>
-
-                <dl>
-                    <div class="pw-row"><span>code</span><span class="pw-mono">{info.code}</span></div>
-                    <div class="pw-row"><span>watchers</span><span class="pw-mono">{info.participants}</span></div>
-                </dl>
-
-                <div>
-                    <label class="pw-label" for="n">your name</label>
-                    <input
-                        id="n"
-                        class="pw-input"
-                        type="text"
-                        placeholder="Guest"
-                        bind:this={nameInput}
-                        bind:value={name}
-                        onkeydown={(e) => e.key === 'Enter' && join()}
-                        spellcheck="false"
-                    />
-                </div>
-
-                <button class="pw-btn" type="button" onclick={join}>join party</button>
-            </div>
-        </div>
-    </div>
-{:else if joined && info && !$watchTogether.synced}
-    <div class="fixed inset-0 z-[300] bg-black flex items-center justify-center">
-        <div class="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-white"></div>
-    </div>
-{:else if joined && info}
+{#if loading || error}
+    <PlayerWait {error} onBack={back} />
+{:else if info && !joined}
+    <EntryPage title={info.media_title} lead={playerLabel ?? t('party.title')}>
+        <form onsubmit={join}>
+            <label class="pw-field">
+                <span>{t('party.name')}</span>
+                <!-- svelte-ignore a11y_autofocus -->
+                <input bind:value={name} placeholder={t('party.guest')} autofocus spellcheck="false" />
+            </label>
+            <button class="pw-btn is-go">{t('party.join')}</button>
+        </form>
+        {#snippet foot()}{plural('player.watching', info?.participants ?? 0)}{/snippet}
+    </EntryPage>
+{:else if info && !$watchTogether.synced}
+    <PlayerWait onBack={back} />
+{:else if info}
     {#key info.stream_id}
         <Player
             src={`/api/party/${code}/stream?ep=${info.stream_id}`}
@@ -178,3 +105,14 @@
         />
     {/key}
 {/if}
+
+<style>
+    form {
+        display: grid;
+        justify-items: start;
+        gap: 18px;
+    }
+    label {
+        width: 100%;
+    }
+</style>

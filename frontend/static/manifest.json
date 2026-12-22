@@ -3,8 +3,8 @@
     "short_name": "pleasewatch",
     "start_url": "/",
     "display": "standalone",
-    "background_color": "#1d1222",
-    "theme_color": "#1d1222",
+    "background_color": "#111214",
+    "theme_color": "#111214",
     "orientation": "natural",
     "icons": [
         { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },

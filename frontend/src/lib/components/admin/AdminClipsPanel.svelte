@@ -1,86 +1,124 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { api, type ClipInfo } from '#lib/api.ts';
+    import CopyButton from '#lib/components/CopyButton.svelte';
+    import EmptyState from '#lib/components/EmptyState.svelte';
     import Icon from '#lib/components/Icon.svelte';
-    import type { CountSetter } from './adminUtils';
-
-    type Props = {
-        onCount?: CountSetter;
-    };
-
-    let { onCount }: Props = $props();
+    import { fmtSeconds } from '#lib/duration.ts';
+    import { fmtBytes, fmtDateTime } from '#lib/format.ts';
+    import { t } from '#lib/i18n.svelte.ts';
+    import { ask, tellError } from '#lib/notices.svelte.ts';
+    import { refresher } from '#lib/refresher.svelte.ts';
 
     let clips = $state<ClipInfo[]>([]);
+    let loading = $state(true);
 
-    onMount(() => {
-        loadClips().catch(() => {});
-    });
-
-    async function loadClips() {
-        clips = await api.listClips();
-        onCount?.(null);
+    async function load() {
+        try {
+            clips = await api.listClips();
+        } catch (e) {
+            tellError(e, t('common.load_failed'));
+        } finally {
+            loading = false;
+        }
     }
 
-    async function deleteClip(id: string) {
-        if (!confirm('delete this clip?')) return;
-        await api.deleteClip(id);
-        clips = clips.filter((x) => x.id !== id);
+    onMount(load);
+    $effect(() => refresher.onRefresh(load));
+
+    async function remove(clip: ClipInfo) {
+        const agreed = await ask({
+            title: t('admin.clips.delete_confirm'),
+            body: t('admin.clips.delete_confirm.body'),
+            action: t('common.delete'),
+            danger: true
+        });
+        if (!agreed) return;
+        try {
+            await api.deleteClip(clip.id);
+            clips = clips.filter((other) => other.id !== clip.id);
+        } catch (e) {
+            tellError(e, t('common.save_failed'));
+        }
     }
 
-    function copyClip(id: string) {
-        navigator.clipboard.writeText(`${location.origin}/clip/${id}`);
+    function factsOf(clip: ClipInfo): string {
+        return [
+            fmtSeconds(clip.end_sec - clip.start_sec),
+            clip.file_size && fmtBytes(clip.file_size),
+            clip.subtitle_id && t('admin.clips.subs')
+        ]
+            .filter(Boolean)
+            .join(' · ');
     }
 </script>
 
-{#if clips.length === 0}
-    <div class="bg-gray-900 rounded-xl p-8 text-center">
-        <div class="w-16 h-16 rounded-full bg-gray-800 mx-auto mb-3 flex items-center justify-center">
-            <Icon name="play" class="w-7 h-7 text-gray-600" />
-        </div>
-        <p class="text-white font-medium">no clips yet</p>
-        <p class="text-gray-500 text-sm mt-1">cut a clip from the player to see it here.</p>
-    </div>
+{#if loading}
+    <EmptyState loading />
+{:else if clips.length === 0}
+    <EmptyState icon="scissors" title={t('admin.clips.none')} body={t('admin.clips.none.body')} />
 {:else}
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {#each clips as c (c.id)}
-            {@const dur = c.end_sec - c.start_sec}
-            {@const mb = c.file_size ? (c.file_size / 1024 / 1024).toFixed(1) : '?'}
-            <div
-                class="bg-gray-900 rounded-lg overflow-hidden border border-white/5 hover:border-white/15 transition-colors"
-            >
-                <video src={`/api/clips/${c.id}`} controls preload="metadata" class="w-full aspect-video bg-black">
-                    <track kind="captions" />
-                </video>
-                <div class="p-3 flex items-center justify-between gap-2">
-                    <div class="min-w-0">
-                        <div class="text-xs text-gray-400 font-mono">
-                            {dur.toFixed(1)}s, {mb} MB
-                            {#if c.subtitle_id}<span class="ml-1 text-primary-400">, subs</span>{/if}
-                        </div>
-                        <div class="text-xs text-gray-500 truncate mt-0.5">
-                            {c.created_at}
-                        </div>
-                    </div>
-                    <div class="flex gap-1.5 flex-shrink-0">
-                        <button
-                            class="w-8 h-8 rounded bg-white/5 hover:bg-white/10 text-gray-300 inline-flex items-center justify-center"
-                            onclick={() => copyClip(c.id)}
-                            title="copy share link"
-                            aria-label="copy share link"
-                        >
-                            <Icon name="copy" class="w-4 h-4" />
-                        </button>
-                        <button
-                            class="w-8 h-8 rounded bg-red-600/80 hover:bg-red-600 text-white inline-flex items-center justify-center"
-                            onclick={() => deleteClip(c.id)}
-                            title="delete clip"
-                            aria-label="delete clip"
-                        >
-                            <Icon name="trash" class="w-4 h-4" />
-                        </button>
-                    </div>
+    <ul>
+        {#each clips as clip (clip.id)}
+            <li>
+                <video src="/api/clips/{clip.id}" controls preload="metadata"><track kind="captions" /></video>
+                <div>
+                    <span>
+                        <b class="pw-cut">{factsOf(clip)}</b>
+                        <small class="pw-cut">{fmtDateTime(clip.created_at)}</small>
+                    </span>
+                    <CopyButton text="{location.origin}/clip/{clip.id}" label={t('admin.clips.copy')} />
+                    <button
+                        class="pw-mini is-danger"
+                        onclick={() => remove(clip)}
+                        aria-label={t('common.delete')}
+                        title={t('common.delete')}
+                    >
+                        <Icon name="trash" class="w-[18px] h-[18px]" />
+                    </button>
                 </div>
-            </div>
+            </li>
         {/each}
-    </div>
+    </ul>
 {/if}
+
+<style>
+    ul {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+        gap: 12px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+    li {
+        overflow: hidden;
+        border-radius: 10px;
+        background: var(--pw-up);
+    }
+    video {
+        display: block;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        background: #000;
+    }
+    div {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        padding: 8px 8px 8px 14px;
+    }
+    span {
+        flex: 1;
+        min-width: 0;
+        font-size: 13.5px;
+        line-height: 1.4;
+    }
+    b {
+        font-weight: 600;
+    }
+    small {
+        color: var(--pw-fg-dim);
+        font-size: 12.5px;
+    }
+</style>

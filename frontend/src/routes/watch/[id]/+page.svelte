@@ -12,9 +12,12 @@
         type User
     } from '#lib/api.ts';
     import Player from '#lib/components/Player.svelte';
-    import { i18n, subLangCode } from '#lib/i18n.svelte.ts';
+    import PlayerWait from '#lib/components/player/PlayerWait.svelte';
+    import { i18n, subLangCode, t } from '#lib/i18n.svelte.ts';
     import { watchTogether } from '#lib/stores/watchTogether.ts';
     import { get } from 'svelte/store';
+    import { episodeCode } from '#lib/episodeCode.ts';
+    import { progressSaver } from '#lib/watchProgress.ts';
 
     function announcePartyEpisode(epId: string) {
         const wt = get(watchTogether);
@@ -36,9 +39,6 @@
 
     const id = $derived(page.params.id ?? '');
     const epQuery = $derived(page.url.searchParams.get('ep'));
-
-    let lastSavedPos = 0;
-    let lastSavedAt = 0;
 
     async function loadSubs(ownerId: string) {
         const load = ++subLoad;
@@ -83,21 +83,7 @@
         }
     }
 
-    function onProgress(position: number, duration: number) {
-        if (!media || duration <= 0) return;
-        const now = Date.now();
-        const moved = Math.abs(position - lastSavedPos) > 5;
-        const due = now - lastSavedAt > 10_000;
-        if (!moved && !due) return;
-        lastSavedPos = position;
-        lastSavedAt = now;
-        api.saveProgress({
-            media_id: media.id,
-            episode_id: cur?.id ?? null,
-            position: Math.floor(position),
-            duration: Math.floor(duration)
-        }).catch(() => {});
-    }
+    const onProgress = progressSaver(() => media && { media_id: media.id, episode_id: cur?.id ?? null });
 
     onMount(async () => {
         const [u, m] = await Promise.all([api.me().catch(() => null), api.getMedia(id).catch(() => null)]);
@@ -107,7 +93,7 @@
         }
         user = u;
         if (!m) {
-            err = 'media not found';
+            err = t('watch.error.gone');
             loading = false;
             return;
         }
@@ -118,14 +104,14 @@
             const all = m.episodes ?? [];
             const pick = epQuery ? all.find((e) => e.id === epQuery) : all.find((e) => !!e.file_path);
             if (!pick?.file_path) {
-                err = 'no playable episode';
+                err = t('watch.error.episode');
                 loading = false;
                 return;
             }
             cur = pick;
             ownerId = pick.id;
         } else if (!m.file_path) {
-            err = 'movie not downloaded';
+            err = t('watch.error.movie');
             loading = false;
             return;
         }
@@ -193,14 +179,14 @@
     const playerLabel = $derived.by(() => {
         if (!cur) return null;
         const tEp = tmdbEps.find((e) => e.episode_number === cur!.episode);
-        const head = `S${String(cur.season).padStart(2, '0')}E${String(cur.episode).padStart(2, '0')}`;
+        const head = episodeCode(cur.season, cur.episode);
         return tEp ? `${head} - ${tEp.name}` : head;
     });
 
     const pageTitle = $derived.by(() => {
-        if (!media) return 'watch';
+        if (!media) return t('common.loading');
         if (cur) {
-            const head = `S${String(cur.season).padStart(2, '0')}E${String(cur.episode).padStart(2, '0')}`;
+            const head = episodeCode(cur.season, cur.episode);
             return `${head} - ${media.title}`;
         }
         return media.title;
@@ -209,17 +195,8 @@
 
 <svelte:head><title>{pageTitle} - pleasewatch</title></svelte:head>
 
-{#if loading}
-    <div class="fixed inset-0 z-[300] bg-black flex items-center justify-center">
-        <div class="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-white"></div>
-    </div>
-{:else if err}
-    <div class="fixed inset-0 z-[300] bg-black flex items-center justify-center text-white">
-        <div class="text-center">
-            <p class="text-sm text-gray-300 mb-4">{err}</p>
-            <button class="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-sm" onclick={back}>back</button>
-        </div>
-    </div>
+{#if loading || err}
+    <PlayerWait error={err} onBack={back} />
 {:else if media}
     <Player
         src={api.streamUrl(cur?.id ?? media.id)}

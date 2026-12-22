@@ -17,6 +17,7 @@
 
 <script lang="ts">
     import { i18n, t } from '#lib/i18n.svelte.ts';
+    import { shelfPoster, titleHref } from '#lib/mediaKind.ts';
     import Icon from './Icon.svelte';
 
     let {
@@ -29,13 +30,7 @@
         onShowcase: (item: CollectionCardItem) => void;
     } = $props();
 
-    function href(): string {
-        return `/${item.kind === 'movie' ? 'movie' : 'tv'}/${item.tmdb_id}`;
-    }
-
-    function poster(): string {
-        return item.poster_url?.replace('/w500/', '/w342/') ?? '';
-    }
+    const href = $derived(titleHref(item.kind, item.tmdb_id));
 
     function finished(): string {
         if (!item.completed_at) return '';
@@ -52,9 +47,9 @@
 
 <article class="collection-card">
     <div class="cover-wrap">
-        <a class:pw-plat-frame={item.status === 'completed'} class="cover" href={href()} aria-label={item.title}>
+        <a class:pw-plat-frame={item.status === 'completed'} class="cover" {href} aria-label={item.title}>
             {#if item.poster_url}
-                <img src={poster()} alt={item.title} loading="lazy" decoding="async" />
+                <img src={shelfPoster(item.poster_url)} alt={item.title} loading="lazy" decoding="async" />
             {:else}
                 <span class="no-poster">
                     <Icon name="screen-text" class="w-10 h-10" strokeWidth={1.3} />
@@ -85,11 +80,11 @@
         {/if}
     </div>
 
-    <a class="title" href={href()}>{item.title}</a>
+    <a class="title" {href}>{item.title}</a>
     <div class="meta">
         {#if item.meta}<span>{item.meta}</span>{/if}
         {#if item.status === 'completed' && item.completed_at}
-            <span>{t('collection.completed_on', { date: finished() })}</span>
+            <span title={t('collection.completed_on', { date: finished() })}>{finished()}</span>
         {/if}
     </div>
 </article>
@@ -108,20 +103,22 @@
         display: block;
         aspect-ratio: 2 / 3;
         overflow: hidden;
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        border-radius: 8px;
-        background: #101114;
-        transition: border-color 0.15s ease;
+        border-radius: 6px;
+        background: var(--pw-up);
     }
 
-    .cover:hover {
-        border-color: rgba(255, 255, 255, 0.28);
+    .cover:hover img {
+        filter: brightness(1.12);
+        scale: 1.04;
     }
 
     .cover img {
         width: 100%;
         height: 100%;
         object-fit: cover;
+        transition:
+            filter var(--pw-medium),
+            scale var(--pw-slow) var(--pw-ease);
     }
 
     .no-poster {
@@ -129,8 +126,7 @@
         width: 100%;
         height: 100%;
         place-items: center;
-        background: #111318;
-        color: #3f4652;
+        color: var(--pw-up3);
     }
 
     .kind {
@@ -141,10 +137,8 @@
         border-radius: 4px;
         background: rgba(5, 6, 8, 0.7);
         color: rgba(255, 255, 255, 0.78);
-        font-size: 9px;
-        font-weight: 600;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
+        font-size: 11px;
+        font-weight: 550;
     }
 
     .pin {
@@ -198,13 +192,17 @@
         margin-top: 3px;
         gap: 3px 8px;
         overflow: hidden;
-        color: rgba(220, 220, 225, 0.4);
-        font-size: 10.5px;
+        color: var(--pw-fg-dim);
+        font-size: 12px;
         line-height: 1.3;
         white-space: nowrap;
     }
 
     .meta span {
+        flex: none;
+    }
+    .meta span:last-child {
+        flex: 0 1 auto;
         overflow: hidden;
         text-overflow: ellipsis;
     }
@@ -213,11 +211,5 @@
     a:focus-visible {
         outline: 2px solid var(--pw-accent);
         outline-offset: 3px;
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-        .cover {
-            transition: none;
-        }
     }
 </style>

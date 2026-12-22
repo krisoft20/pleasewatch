@@ -1364,6 +1364,7 @@ export const api = {
             body: JSON.stringify({ media_id, episode_id })
         }),
     partyInfo: (code: string) => request<PartyInfo>(`/api/party/${code}`),
+    partySubs: (code: string) => request<MediaSubtitle[]>(`/api/party/${code}/subs`),
     setPartyEpisode: (code: string, episode_id: string) =>
         request<{ ok: boolean }>(`/api/party/${code}/episode`, {
             method: 'POST',
@@ -1375,7 +1376,7 @@ export const api = {
         opts: {
             kind?: string;
             imdb?: string;
-            source?: 'jackett' | 'prowlarr' | 'ext' | 'bits';
+            source?: TorrentSource;
             abs?: number;
             signal?: AbortSignal;
         } = {}
@@ -1493,9 +1494,7 @@ export const api = {
     learnStatus: () => request<LearnStatus>('/api/learn/status'),
 
     learnLookup: (lang: string, word: string, gloss: string) =>
-        request<LearnLookup>(
-            '/api/learn/lookup?' + new URLSearchParams({ lang, word, gloss }).toString()
-        ),
+        request<LearnLookup>('/api/learn/lookup?' + new URLSearchParams({ lang, word, gloss }).toString()),
 
     learnAnalyze: (lang: string, words: string[]) =>
         request<{ lemmas: Record<string, string> }>('/api/learn/analyze', {
@@ -1515,15 +1514,12 @@ export const api = {
         }),
 
     learnCards: (lang: string, due: boolean) =>
-        request<LearnCard[]>(
-            '/api/learn/cards?' + new URLSearchParams({ lang, due: String(due) }).toString()
-        ),
+        request<LearnCard[]>('/api/learn/cards?' + new URLSearchParams({ lang, due: String(due) }).toString()),
 
     learnAddCard: (card: NewLearnCard) =>
         request<{ id: string }>('/api/learn/cards', { method: 'POST', body: JSON.stringify(card) }),
 
-    learnDeleteCard: (id: string) =>
-        request<void>('/api/learn/cards/' + encodeURIComponent(id), { method: 'DELETE' }),
+    learnDeleteCard: (id: string) => request<void>('/api/learn/cards/' + encodeURIComponent(id), { method: 'DELETE' }),
 
     learnReview: (id: string, rating: 1 | 2 | 3 | 4) =>
         request<{ due: string }>('/api/learn/cards/' + encodeURIComponent(id) + '/review', {
@@ -1578,6 +1574,9 @@ export type AppMetrics = {
 };
 
 export type Insight = {
+    /** Name of the finding. Older servers send only the English text. */
+    code?: string;
+    count: number;
     severity: 'info' | 'warning' | 'critical';
     title: string;
     detail: string;
@@ -1745,6 +1744,9 @@ export type AdminSettingsUpdate = {
     qbit_user: string;
     qbit_pass: string;
 };
+
+/** Where the results of a torrent search come from. */
+export type TorrentSource = 'jackett' | 'prowlarr' | 'ext' | 'bits';
 
 export type TorrentOption = {
     provider: string;

@@ -217,18 +217,6 @@ export function abbrOf(name: string): string {
     return initials.length >= 3 ? initials : words[0].slice(0, 3).toUpperCase();
 }
 
-export function countdown(mins: number | null): string {
-    if (mins === null || mins < 0) return '';
-    if (mins < 60) return `in ${mins}m`;
-    if (mins < 60 * 24) {
-        const h = Math.floor(mins / 60);
-        const m = mins % 60;
-        return m ? `in ${h}h ${m}m` : `in ${h}h`;
-    }
-    const d = Math.round(mins / (60 * 24));
-    return d <= 1 ? 'tomorrow' : `in ${d}d`;
-}
-
 export function darkLogo(url: string | null): string | null {
     return url ? url.replace('/500/', '/500-dark/') : null;
 }
@@ -289,20 +277,19 @@ export const favTeams = new FavTeams();
 
 export const livePick = $state<{ id: string | null }>({ id: null });
 
-export type Family = { key: string; label: string; tint: string };
-
-export const FAMILIES: Family[] = [
-    { key: 'soccer', label: 'Soccer', tint: '#3ddc84' },
-    { key: 'football', label: 'Football', tint: '#f0873a' },
-    { key: 'basketball', label: 'Basketball', tint: '#ff7a45' },
-    { key: 'baseball', label: 'Baseball', tint: '#5aa9ff' },
-    { key: 'hockey', label: 'Hockey', tint: '#7fd4ff' },
-    { key: 'combat', label: 'Combat', tint: '#ff5a5a' },
-    { key: 'motor', label: 'Motorsport', tint: '#ffd34d' },
-    { key: 'handball', label: 'Handball', tint: '#c48bff' },
-    { key: 'volleyball', label: 'Volleyball', tint: '#ffb347' },
-    { key: 'other', label: 'Other', tint: '#b9b9c2' }
-];
+/** Sports in the order of the filter. */
+export const FAMILIES = [
+    'soccer',
+    'football',
+    'basketball',
+    'baseball',
+    'hockey',
+    'combat',
+    'motor',
+    'handball',
+    'volleyball',
+    'other'
+] as const;
 
 const FAMILY_RULES: [RegExp, string][] = [
     [/^(nfl|cfb|ncaaf|xfl|ufl|cfl)$/, 'football'],

@@ -1,113 +1,142 @@
 <script lang="ts">
+    import { fly } from 'svelte/transition';
+    import CopyButton from '#lib/components/CopyButton.svelte';
+    import { t } from '#lib/i18n.svelte.ts';
+    import { MOTION } from '#lib/motion.ts';
     import Icon from '../Icon.svelte';
 
+    /** Seconds one click moves an end of the clip, also its shortest length. */
+    const STEP = 1;
+
     let {
-        clipMode,
-        clipStart = $bindable(0),
-        clipEnd = $bindable(0),
+        clipStart = $bindable(),
+        clipEnd = $bindable(),
+        clipUrl,
         currentTime,
         duration,
         clipCreating,
-        clipShowResult,
+        failed,
         fmt,
-        onCopyLink,
         onExit,
         onCreate
     }: {
-        clipMode: boolean;
         clipStart: number;
         clipEnd: number;
+        /** Address of the finished clip, empty until it is made. */
+        clipUrl: string;
         currentTime: number;
         duration: number;
         clipCreating: boolean;
-        clipShowResult: boolean;
+        failed: boolean;
         fmt: (time: number) => string;
-        onCopyLink: () => void;
         onExit: () => void;
         onCreate: () => void;
     } = $props();
 
-    const dur = $derived(Math.max(0, clipEnd - clipStart));
+    const setStart = (time: number) => (clipStart = Math.max(0, Math.min(clipEnd - STEP, time)));
+    const setEnd = (time: number) => (clipEnd = Math.min(duration, Math.max(clipStart + STEP, time)));
 </script>
 
-{#if clipMode}
-    <div class="absolute top-20 left-0 right-0 z-[55] flex justify-center px-4">
-        {#if clipShowResult}
-            <div class="pw-clip-card">
-                <button class="pw-clip-btn pw-clip-btn-primary" onclick={onCopyLink}>copy link</button>
-                <button class="pw-clip-btn pw-clip-btn-ghost" onclick={onExit}>close</button>
-            </div>
-        {:else}
-            <div class="pw-clip-card pw-clip-trim">
-                <div class="pw-clip-group">
-                    <span class="pw-clip-label">from</span>
-                    <div class="pw-clip-stepper pw-clip-stepper-start">
-                        <button
-                            class="pw-clip-step"
-                            onclick={() => {
-                                clipStart = Math.max(0, clipStart - 1);
-                            }}>-</button
-                        >
-                        <button
-                            class="pw-clip-time pw-clip-time-start"
-                            onclick={() => {
-                                clipStart = currentTime;
-                            }}
-                            title="set from current position">{fmt(clipStart)}</button
-                        >
-                        <button
-                            class="pw-clip-step"
-                            onclick={() => {
-                                clipStart = Math.min(clipEnd - 1, clipStart + 1);
-                            }}>+</button
-                        >
-                    </div>
-                </div>
-                <div class="pw-clip-arrow">
-                    <span>-></span>
-                    <span class="pw-clip-dur">{dur.toFixed(1)}s</span>
-                </div>
-                <div class="pw-clip-group">
-                    <span class="pw-clip-label">to</span>
-                    <div class="pw-clip-stepper pw-clip-stepper-end">
-                        <button
-                            class="pw-clip-step"
-                            onclick={() => {
-                                clipEnd = Math.max(clipStart + 1, clipEnd - 1);
-                            }}>-</button
-                        >
-                        <button
-                            class="pw-clip-time pw-clip-time-end"
-                            onclick={() => {
-                                clipEnd = currentTime;
-                            }}
-                            title="set from current position">{fmt(clipEnd)}</button
-                        >
-                        <button
-                            class="pw-clip-step"
-                            onclick={() => {
-                                clipEnd = Math.min(duration, clipEnd + 1);
-                            }}>+</button
-                        >
-                    </div>
-                </div>
-                <div class="pw-clip-divider"></div>
-                <button class="pw-clip-action pw-clip-cancel" onclick={onExit} aria-label="cancel">
-                    <Icon name="close" class="w-5 h-5" />
-                </button>
-                <button
-                    class="pw-clip-action pw-clip-create"
-                    onclick={onCreate}
-                    disabled={clipCreating || clipEnd <= clipStart}
-                    aria-label="create clip"
-                >
-                    {#if clipCreating}
-                        <div class="pw-clip-spin"></div>
-                    {:else}
-                        <Icon name="check-alt" class="w-4 h-4" strokeWidth={2.6} />
-                    {/if}
-                </button>
-            </div>
-        {/if}
+{#snippet end(name: string, value: number, set: (time: number) => void)}
+    <div class="end" role="group" aria-label={name}>
+        <span>{name}</span>
+        <button class="pw-mini" onclick={() => set(value - STEP)} aria-label={t('player.clip_earlier')}>−</button>
+        <button class="time" onclick={() => set(currentTime)} title={t('player.clip_here')}>{fmt(value)}</button>
+        <button class="pw-mini" onclick={() => set(value + STEP)} aria-label={t('player.clip_later')}>+</button>
     </div>
-{/if}
+{/snippet}
+
+<div
+    class="clip"
+    role="dialog"
+    aria-label={t('player.create_clip')}
+    transition:fly={{ y: -MOTION.rise, duration: MOTION.medium }}
+>
+    {#if clipUrl}
+        <Icon name="scissors" class="w-[18px] h-[18px]" />
+        <code>{clipUrl}</code>
+        <CopyButton text={clipUrl} />
+    {:else}
+        {@render end(t('player.clip_from'), clipStart, setStart)}
+        {@render end(t('player.clip_to'), clipEnd, setEnd)}
+        <button class="pw-btn is-go" disabled={clipCreating || clipEnd <= clipStart} onclick={onCreate}>
+            {clipCreating ? t('player.clip_making') : t('player.clip_make', { time: fmt(clipEnd - clipStart) })}
+        </button>
+    {/if}
+    <button class="pw-mini" onclick={onExit} aria-label={t('common.close')} title={t('common.close')}>
+        <Icon name="close" class="w-[17px] h-[17px]" strokeWidth={2} />
+    </button>
+    {#if failed}<p role="alert">{t('player.clip_failed')}</p>{/if}
+</div>
+
+<style>
+    .clip {
+        position: absolute;
+        z-index: 55;
+        top: calc(84px + env(safe-area-inset-top));
+        left: 50%;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 10px 14px;
+        width: max-content;
+        max-width: calc(100% - 24px);
+        padding: 10px 12px 10px 16px;
+        border-radius: 14px;
+        background: var(--pw-bg);
+        box-shadow:
+            0 0 0 1px var(--pw-line),
+            0 24px 60px -18px rgb(0 0 0 / 0.6);
+        color: var(--pw-fg);
+        translate: -50% 0;
+    }
+    .end {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+    }
+    .end span {
+        margin-right: 4px;
+        color: var(--pw-fg-dim);
+        font-size: 13.5px;
+    }
+    .end .pw-mini {
+        font: inherit;
+        font-size: 17px;
+    }
+    .time {
+        min-width: 62px;
+        height: 34px;
+        padding: 0 8px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--pw-up2);
+        color: var(--pw-fg);
+        font: inherit;
+        font-size: 14px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+    }
+    .time:hover {
+        background: var(--pw-up3);
+    }
+    .pw-btn {
+        height: 36px;
+    }
+    code {
+        max-width: 340px;
+        overflow: hidden;
+        font-size: 13px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    p {
+        width: 100%;
+        margin: 0;
+        color: var(--pw-danger);
+        font-size: 13.5px;
+        text-align: center;
+    }
+</style>

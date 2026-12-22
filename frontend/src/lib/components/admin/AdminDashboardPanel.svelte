@@ -1,285 +1,278 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { api, type AppMetrics, type HealthCheck, type Insight, type SystemMetrics } from '#lib/api.ts';
-    import { fmtSize, fmtUptime, type CountSetter } from './adminUtils';
+    import { fmtSpan } from '#lib/duration.ts';
+    import EmptyState from '#lib/components/EmptyState.svelte';
+    import Icon, { type IconName } from '#lib/components/Icon.svelte';
+    import { levelOf } from '#lib/components/Meter.svelte';
+    import { fmtBytes, languageName, locale } from '#lib/format.ts';
+    import { plural, t } from '#lib/i18n.svelte.ts';
+    import { adminHref, type AdminTab } from '#lib/nav.ts';
+    import { refresher } from '#lib/refresher.svelte.ts';
+    import BarList, { type Bar } from './BarList.svelte';
+    import StatTile from './StatTile.svelte';
 
-    type Props = {
-        onCount?: CountSetter;
+    const POLL_MS = 30_000;
+    const BARS = 6;
+    /** Shares of use from which a meter changes color: [warning, critical]. */
+    const LIMITS = { cpu: [0.5, 0.8], memory: [0.5, 0.8], disk: [0.75, 0.9] } as const;
+    const INSIGHT_ICON: Record<Insight['severity'], IconName> = {
+        info: 'info',
+        warning: 'warning',
+        critical: 'warning'
+    };
+    /** Reasons given by the server, with the text shown for each. */
+    const REASONS: Record<string, string> = {
+        'not configured': 'services.off',
+        'api key not set': 'services.no_key'
     };
 
-    let { onCount }: Props = $props();
-
-    let systemMetrics = $state<SystemMetrics | null>(null);
-    let appMetrics = $state<AppMetrics | null>(null);
-    let serviceHealth = $state<HealthCheck[]>([]);
+    let system = $state<SystemMetrics | null>(null);
+    let app = $state<AppMetrics | null>(null);
+    let health = $state<HealthCheck[]>([]);
     let insights = $state<Insight[]>([]);
-    let healthCheckedAt = $state(0);
-    let healthLoading = $state(false);
-    let dashTimer: ReturnType<typeof setInterval> | null = null;
+    let loading = $state(true);
 
-    let diskPct = $derived(
-        systemMetrics && systemMetrics.disk_total_bytes > 0
-            ? (systemMetrics.disk_used_bytes / systemMetrics.disk_total_bytes) * 100
-            : 0
-    );
-    let langMax = $derived(appMetrics?.subtitles.by_language[0]?.count || 1);
-    let srcMax = $derived(appMetrics?.subtitles.by_source[0]?.count || 1);
-
-    onMount(() => {
-        refreshDashboard();
-        dashTimer = setInterval(refreshDashboard, 30000);
-        return () => {
-            if (dashTimer) clearInterval(dashTimer);
-        };
-    });
-
-    function setInsights(next: Insight[]) {
-        insights = next;
-        onCount?.(next.filter((i) => i.severity !== 'info').length || null);
+    async function load() {
+        const parts = await Promise.allSettled([
+            api.adminSystem().then((value) => (system = value)),
+            api.adminMetrics().then((value) => (app = value)),
+            api.adminInsights().then((value) => (insights = value.insights)),
+            api.adminHealth().then((value) => (health = value))
+        ]);
+        for (const part of parts) if (part.status === 'rejected') console.error('[admin] load failed', part.reason);
+        loading = false;
     }
 
-    async function refreshDashboard() {
-        api.adminSystem()
-            .then((d) => {
-                systemMetrics = d;
-            })
-            .catch(() => {});
-        api.adminMetrics()
-            .then((d) => {
-                appMetrics = d;
-            })
-            .catch(() => {});
-        api.adminInsights()
-            .then((d) => setInsights(d.insights || []))
-            .catch(() => {});
-        healthLoading = true;
-        api.adminHealth()
-            .then((d) => {
-                serviceHealth = d;
-                healthCheckedAt = Math.floor(Date.now() / 1000);
-            })
-            .catch(() => {})
-            .finally(() => {
-                healthLoading = false;
-            });
+    onMount(() => {
+        void load();
+        const poll = setInterval(load, POLL_MS);
+        return () => clearInterval(poll);
+    });
+    $effect(() => refresher.onRefresh(load));
+
+    const percent = (share: number) => share.toLocaleString(locale(), { style: 'percent', maximumFractionDigits: 0 });
+    const diskShare = $derived(system?.disk_total_bytes ? system.disk_used_bytes / system.disk_total_bytes : 0);
+
+    function used(bytes: number, total: number): string {
+        return t('admin.used_of', { used: fmtBytes(bytes), total: fmtBytes(total) });
+    }
+
+    function insightTitle(insight: Insight): string {
+        if (!insight.code) return insight.title;
+        return insight.code === 'pending'
+            ? plural('admin.insight.pending', insight.count)
+            : t(`admin.insight.${insight.code}`);
+    }
+
+    function insightTab(insight: Insight): AdminTab {
+        return insight.code === 'pending' ? 'users' : 'settings';
+    }
+
+    function bars(rows: { name: string; count: number }[], label: (name: string) => string): Bar[] {
+        return rows.slice(0, BARS).map(({ name, count }) => ({
+            key: name,
+            label: label(name),
+            value: count.toLocaleString(locale()),
+            amount: count
+        }));
     }
 </script>
 
-<div class="space-y-6">
-    {#if insights.length > 0}
-        <div class="space-y-2">
-            {#each insights as ins}
-                <div
-                    class="rounded-lg p-3 flex items-start gap-3 {ins.severity === 'critical'
-                        ? 'bg-red-950 border border-red-800'
-                        : ins.severity === 'warning'
-                          ? 'bg-yellow-950 border border-yellow-800'
-                          : 'bg-blue-950 border border-blue-800'}"
-                >
-                    <span
-                        class="w-2 h-2 mt-1.5 rounded-full flex-shrink-0 {ins.severity === 'critical'
-                            ? 'bg-red-400'
-                            : ins.severity === 'warning'
-                              ? 'bg-yellow-400'
-                              : 'bg-blue-400'}"
-                    ></span>
-                    <div class="flex-1">
-                        <p class="text-white text-sm font-medium">{ins.title}</p>
-                        <p class="text-gray-400 text-xs">{ins.detail}</p>
-                    </div>
-                </div>
-            {/each}
-        </div>
-    {/if}
+{#if loading}<EmptyState loading />{/if}
 
-    {#if systemMetrics}
-        <div>
-            <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider mb-3">System</h2>
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">CPU</p>
-                    <p class="text-2xl font-bold text-white">
-                        {systemMetrics.cpu_percent.toFixed(1)}%
-                    </p>
-                    <div class="mt-2 h-1 bg-gray-700 rounded-full overflow-hidden">
-                        <div
-                            class="h-full {systemMetrics.cpu_percent > 80
-                                ? 'bg-red-500'
-                                : systemMetrics.cpu_percent > 50
-                                  ? 'bg-yellow-500'
-                                  : 'bg-green-500'}"
-                            style="width: {systemMetrics.cpu_percent}%"
-                        ></div>
-                    </div>
-                    <p class="text-xs text-gray-500 mt-2">
-                        load {systemMetrics.load_avg[0].toFixed(2)}
-                        {systemMetrics.load_avg[1].toFixed(2)}
-                        {systemMetrics.load_avg[2].toFixed(2)}
-                    </p>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Memory</p>
-                    <p class="text-2xl font-bold text-white">
-                        {systemMetrics.memory_percent.toFixed(0)}%
-                    </p>
-                    <div class="mt-2 h-1 bg-gray-700 rounded-full overflow-hidden">
-                        <div
-                            class="h-full {systemMetrics.memory_percent > 80
-                                ? 'bg-red-500'
-                                : systemMetrics.memory_percent > 50
-                                  ? 'bg-yellow-500'
-                                  : 'bg-green-500'}"
-                            style="width: {systemMetrics.memory_percent}%"
-                        ></div>
-                    </div>
-                    <p class="text-xs text-gray-500 mt-2">
-                        {fmtSize(systemMetrics.memory_used_bytes)} / {fmtSize(systemMetrics.memory_total_bytes)}
-                    </p>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Disk</p>
-                    <p class="text-2xl font-bold text-white">{diskPct.toFixed(0)}%</p>
-                    <div class="mt-2 h-1 bg-gray-700 rounded-full overflow-hidden">
-                        <div
-                            class="h-full {diskPct > 90
-                                ? 'bg-red-500'
-                                : diskPct > 75
-                                  ? 'bg-yellow-500'
-                                  : 'bg-green-500'}"
-                            style="width: {diskPct}%"
-                        ></div>
-                    </div>
-                    <p class="text-xs text-gray-500 mt-2">
-                        {fmtSize(systemMetrics.disk_used_bytes)} / {fmtSize(systemMetrics.disk_total_bytes)}
-                    </p>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Uptime</p>
-                    <p class="text-2xl font-bold text-white">
-                        {fmtUptime(systemMetrics.uptime_seconds)}
-                    </p>
-                    <p class="text-xs text-gray-500 mt-7">host system</p>
-                </div>
-            </div>
-        </div>
-    {/if}
-
-    {#if appMetrics}
-        <div>
-            <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider mb-3">App</h2>
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Media</p>
-                    <p class="text-2xl font-bold text-white">
-                        {appMetrics.media.ready}<span class="text-sm text-gray-500"> / {appMetrics.media.total}</span>
-                    </p>
-                    <p class="text-xs text-gray-500 mt-2">
-                        {appMetrics.media.error} errored
-                    </p>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Episodes</p>
-                    <p class="text-2xl font-bold text-white">
-                        {appMetrics.episodes.ready}<span class="text-sm text-gray-500">
-                            / {appMetrics.episodes.total}</span
-                        >
-                    </p>
-                    <p class="text-xs text-gray-500 mt-2">ready / total</p>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Downloads</p>
-                    <p class="text-2xl font-bold text-white">
-                        {appMetrics.downloads.active}
-                    </p>
-                    <p class="text-xs text-gray-500 mt-2">
-                        active, {appMetrics.downloads.errored} errored
-                    </p>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-1">Watch (24h)</p>
-                    <p class="text-2xl font-bold text-white">
-                        {appMetrics.watch.active_last_24h}
-                    </p>
-                    <p class="text-xs text-gray-500 mt-2">
-                        {appMetrics.watch.completed_records} completed total
-                    </p>
-                </div>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-3">
-                        Subtitles by language ({appMetrics.subtitles.total} total)
-                    </p>
-                    <div class="space-y-1.5">
-                        {#if appMetrics.subtitles.by_language.length === 0}
-                            <p class="text-gray-600 text-xs italic">no subtitles indexed yet</p>
-                        {/if}
-                        {#each appMetrics.subtitles.by_language.slice(0, 6) as lang}
-                            <div class="flex items-center gap-2 text-xs">
-                                <span class="text-gray-400 w-12 uppercase">{lang.language}</span>
-                                <div class="flex-1 h-2 bg-gray-700 rounded-full overflow-hidden">
-                                    <div
-                                        class="h-full bg-primary-500"
-                                        style="width: {(lang.count / langMax) * 100}%"
-                                    ></div>
-                                </div>
-                                <span class="text-white tabular-nums w-10 text-right">{lang.count}</span>
-                            </div>
-                        {/each}
-                    </div>
-                </div>
-                <div class="bg-gray-800 rounded-lg p-4">
-                    <p class="text-xs text-gray-500 mb-3">Subtitles by source</p>
-                    <div class="space-y-1.5">
-                        {#if appMetrics.subtitles.by_source.length === 0}
-                            <p class="text-gray-600 text-xs italic">no sources tracked yet</p>
-                        {/if}
-                        {#each appMetrics.subtitles.by_source.slice(0, 6) as src}
-                            <div class="flex items-center gap-2 text-xs">
-                                <span class="text-gray-400 w-28 truncate">{src.source}</span>
-                                <div class="flex-1 h-2 bg-gray-700 rounded-full overflow-hidden">
-                                    <div
-                                        class="h-full bg-primary-500"
-                                        style="width: {(src.count / srcMax) * 100}%"
-                                    ></div>
-                                </div>
-                                <span class="text-white tabular-nums w-10 text-right">{src.count}</span>
-                            </div>
-                        {/each}
-                    </div>
-                </div>
-            </div>
-        </div>
-    {/if}
-
-    <div>
-        <div class="flex items-center justify-between mb-3">
-            <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">External Services</h2>
-            {#if healthLoading}
-                <span class="text-xs text-gray-500">checking...</span>
-            {:else if healthCheckedAt > 0}
-                <span class="text-xs text-gray-500">
-                    checked {Math.round(Date.now() / 1000 - healthCheckedAt)}s ago
+{#if insights.length > 0}
+    <ul class="insights">
+        {#each insights as insight (insight.title)}
+            <li class={insight.severity}>
+                <Icon name={INSIGHT_ICON[insight.severity]} class="w-[22px] h-[22px]" />
+                <span>
+                    <b>{insightTitle(insight)}</b>
+                    <small>{insight.code ? t(`admin.insight.${insight.code}.body`) : insight.detail}</small>
                 </span>
-            {/if}
-        </div>
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-            {#each serviceHealth as svc}
-                <div class="bg-gray-800 rounded-lg p-3 flex items-center justify-between">
-                    <div class="flex items-center gap-2">
-                        <span class="w-2 h-2 rounded-full {svc.ok ? 'bg-green-400' : 'bg-red-400'}"></span>
-                        <span class="text-white text-sm">{svc.name}</span>
-                    </div>
-                    <div class="text-xs text-gray-400">
-                        {#if !svc.ok}{svc.detail ?? 'down'}
-                        {:else if svc.latency_ms !== null}{svc.latency_ms}ms
-                        {/if}
-                    </div>
-                </div>
-            {/each}
-        </div>
-    </div>
+                <a class="pw-btn" href={adminHref(insightTab(insight))}>{t('common.open')}</a>
+            </li>
+        {/each}
+    </ul>
+{/if}
 
-    <button onclick={refreshDashboard} class="text-xs text-primary-400 hover:text-primary-300"> refresh now </button>
-</div>
+{#if system}
+    <section>
+        <h2 class="pw-h2">{t('admin.system')}</h2>
+        <div class="pw-tiles">
+            <StatTile
+                icon="gauge"
+                label={t('admin.cpu')}
+                value={percent(system.cpu_percent / 100)}
+                share={system.cpu_percent / 100}
+                level={levelOf(system.cpu_percent / 100, ...LIMITS.cpu)}
+                note={t('admin.load', { load: system.load_avg.map((n) => n.toFixed(2)).join(' · ') })}
+            />
+            <StatTile
+                icon="database"
+                label={t('admin.memory')}
+                value={percent(system.memory_percent / 100)}
+                share={system.memory_percent / 100}
+                level={levelOf(system.memory_percent / 100, ...LIMITS.memory)}
+                note={used(system.memory_used_bytes, system.memory_total_bytes)}
+            />
+            <StatTile
+                icon="disks"
+                label={t('admin.disk')}
+                value={percent(diskShare)}
+                share={diskShare}
+                level={levelOf(diskShare, ...LIMITS.disk)}
+                note={used(system.disk_used_bytes, system.disk_total_bytes)}
+            />
+            <StatTile
+                icon="clock"
+                label={t('admin.uptime')}
+                value={fmtSpan(system.uptime_seconds)}
+                note={t('admin.uptime.note')}
+            />
+        </div>
+    </section>
+{/if}
+
+{#if app}
+    <section>
+        <h2 class="pw-h2">{t('admin.app')}</h2>
+        <div class="pw-tiles">
+            <StatTile
+                icon="library"
+                label={t('admin.titles')}
+                value={app.media.ready}
+                of={app.media.total}
+                note={app.media.error > 0 ? t('admin.failed_n', { n: app.media.error }) : t('admin.on_disk')}
+            />
+            <StatTile
+                icon="series"
+                label={t('admin.episodes')}
+                value={app.episodes.ready}
+                of={app.episodes.total}
+                note={t('admin.on_disk')}
+            />
+            <StatTile
+                icon="download"
+                label={t('admin.tab.downloads')}
+                value={app.downloads.active}
+                note={app.downloads.errored > 0
+                    ? t('admin.failed_n', { n: app.downloads.errored })
+                    : t('admin.in_progress')}
+            />
+            <StatTile
+                icon="play"
+                label={t('admin.watched_day')}
+                value={app.watch.active_last_24h}
+                note={t('admin.finished_total', { n: app.watch.completed_records.toLocaleString(locale()) })}
+            />
+        </div>
+        <div class="pw-pair">
+            <BarList
+                title={t('admin.subs.languages', { n: app.subtitles.total.toLocaleString(locale()) })}
+                empty={t('admin.subs.none')}
+                bars={bars(
+                    app.subtitles.by_language.map((row) => ({ name: row.language, count: row.count })),
+                    languageName
+                )}
+            />
+            <BarList
+                title={t('admin.subs.sources')}
+                empty={t('admin.subs.none')}
+                bars={bars(
+                    app.subtitles.by_source.map((row) => ({ name: row.source, count: row.count })),
+                    (name) => name
+                )}
+            />
+        </div>
+    </section>
+{/if}
+
+{#if health.length > 0}
+    <section>
+        <h2 class="pw-h2">{t('admin.services')}</h2>
+        <ul class="services">
+            {#each health as service (service.name)}
+                <li>
+                    <span class="pw-state" class:is-ok={service.ok} class:is-bad={!service.ok}>{service.name}</span>
+                    <small class="pw-cut" title={service.detail}>
+                        {#if service.ok}
+                            {service.latency_ms !== null ? `${service.latency_ms} ms` : ''}
+                        {:else}
+                            {service.detail && REASONS[service.detail]
+                                ? t(REASONS[service.detail])
+                                : (service.detail ?? t('services.down'))}
+                        {/if}
+                    </small>
+                </li>
+            {/each}
+        </ul>
+    </section>
+{/if}
+
+<style>
+    section {
+        margin-bottom: 34px;
+    }
+    h2 {
+        margin-bottom: 12px;
+    }
+    .insights,
+    .services {
+        display: grid;
+        gap: 8px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+    .insights {
+        margin-bottom: 30px;
+    }
+    .insights li {
+        --tone: var(--pw-accent);
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 10px 10px 10px 16px;
+        border-radius: 10px;
+        background: color-mix(in oklch, var(--tone) 12%, var(--pw-up));
+    }
+    .insights .warning {
+        --tone: var(--pw-star);
+    }
+    .insights .critical {
+        --tone: var(--pw-danger);
+    }
+    .insights li > :global(svg) {
+        flex: none;
+        color: var(--tone);
+    }
+    .insights span {
+        flex: 1;
+        min-width: 0;
+        font-size: 14px;
+        line-height: 1.4;
+    }
+    .insights b {
+        display: block;
+        font-weight: 600;
+    }
+    small {
+        color: var(--pw-fg-dim);
+        font-size: 13px;
+    }
+    .services {
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
+    }
+    .services li {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        min-height: 44px;
+        padding: 0 16px;
+        border-radius: 10px;
+        background: var(--pw-up);
+        font-size: 14px;
+    }
+</style>

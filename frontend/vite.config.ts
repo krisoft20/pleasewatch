@@ -4,6 +4,8 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
+const API_URL = process.env.PW_API_URL ?? 'http://localhost:3000';
+
 export default defineConfig({
     plugins: [
         tailwindcss(),
@@ -24,8 +26,12 @@ export default defineConfig({
     server: {
         proxy: {
             '/api': {
-                target: process.env.PW_API_URL ?? 'http://localhost:3000',
+                target: API_URL,
                 changeOrigin: false
+            },
+            '/ws': {
+                target: API_URL,
+                ws: true
             }
         }
     }

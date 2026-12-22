@@ -1,145 +1,107 @@
 <script lang="ts">
     import { onMount } from 'svelte';
+    import type { Component } from 'svelte';
     import { goto } from '$app/navigation';
+    import { page } from '$app/state';
+    import { adminCounts } from '#lib/admin.svelte.ts';
     import { api, type User } from '#lib/api.ts';
-    import Icon from '#lib/components/Icon.svelte';
-    import TopBar from '#lib/components/TopBar.svelte';
     import AdminClipsPanel from '#lib/components/admin/AdminClipsPanel.svelte';
     import AdminDashboardPanel from '#lib/components/admin/AdminDashboardPanel.svelte';
     import AdminDownloadsPanel from '#lib/components/admin/AdminDownloadsPanel.svelte';
     import AdminLeaderboardPanel from '#lib/components/admin/AdminLeaderboardPanel.svelte';
     import AdminLogsPanel from '#lib/components/admin/AdminLogsPanel.svelte';
-    import AdminPendingUsersPanel from '#lib/components/admin/AdminPendingUsersPanel.svelte';
     import AdminSettingsPanel from '#lib/components/admin/AdminSettingsPanel.svelte';
     import AdminStoragePanel from '#lib/components/admin/AdminStoragePanel.svelte';
     import AdminUsersPanel from '#lib/components/admin/AdminUsersPanel.svelte';
+    import Icon from '#lib/components/Icon.svelte';
+    import TopBar from '#lib/components/TopBar.svelte';
+    import { t } from '#lib/i18n.svelte.ts';
+    import { ADMIN_TABS, adminHref, currentAdminTab, type AdminTab } from '#lib/nav.ts';
+    import { desk } from '#lib/viewport.svelte.ts';
 
-    type Tab =
-        'dashboard' | 'storage' | 'leaderboard' | 'pending' | 'users' | 'downloads' | 'clips' | 'logs' | 'settings';
+    const PANELS: Record<Exclude<AdminTab, 'users'>, Component> = {
+        dashboard: AdminDashboardPanel,
+        downloads: AdminDownloadsPanel,
+        storage: AdminStoragePanel,
+        leaderboard: AdminLeaderboardPanel,
+        clips: AdminClipsPanel,
+        logs: AdminLogsPanel,
+        settings: AdminSettingsPanel
+    };
 
     let me = $state<User | null>(null);
-    let activeTab = $state<Tab>('dashboard');
-    let loading = $state(true);
-    let tabCounts = $state<Record<Tab, number | null>>({
-        dashboard: null,
-        storage: null,
-        leaderboard: null,
-        pending: null,
-        users: null,
-        downloads: null,
-        clips: null,
-        logs: null,
-        settings: null
-    });
+    let sections = $state<HTMLElement>();
 
-    const tabsList: Array<{ key: Tab; label: string }> = [
-        { key: 'dashboard', label: 'Dashboard' },
-        { key: 'storage', label: 'Storage' },
-        { key: 'leaderboard', label: 'Leaderboard' },
-        { key: 'pending', label: 'Pending Users' },
-        { key: 'users', label: 'All Users' },
-        { key: 'downloads', label: 'Downloads' },
-        { key: 'clips', label: 'Clips' },
-        { key: 'logs', label: 'Logs' },
-        { key: 'settings', label: 'Settings' }
-    ];
+    const tab = $derived(currentAdminTab(page.url));
+    const Panel = $derived(tab === 'users' ? null : PANELS[tab]);
+    const title = $derived(t(`admin.tab.${tab}`));
 
     onMount(async () => {
         try {
-            me = await api.me();
+            const user = await api.me();
+            if (user.role !== 'admin') return goto('/', { replace: true });
+            me = user;
+            void adminCounts.refresh();
         } catch {
-            goto('/login', { replace: true });
-            return;
+            void goto('/login', { replace: true });
         }
-        if (me.role !== 'admin') {
-            goto('/', { replace: true });
-            return;
-        }
-        const requested = new URLSearchParams(window.location.search).get('tab') as Tab | null;
-        if (requested && tabsList.some((t) => t.key === requested)) {
-            activeTab = requested;
-        }
-        loading = false;
     });
 
-    function selectTab(tab: Tab) {
-        activeTab = tab;
-        const url = new URL(window.location.href);
-        url.searchParams.set('tab', tab);
-        history.replaceState(history.state, '', url.pathname + url.search);
-    }
-
-    function setTabCount(tab: Tab, count: number | null) {
-        tabCounts = { ...tabCounts, [tab]: count };
-    }
-
-    function countFor(tab: Tab): number | null {
-        return tabCounts[tab];
-    }
+    /** On phones the open section is scrolled into the row. */
+    $effect(() => {
+        void tab;
+        sections?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    });
 </script>
 
-<svelte:head><title>{activeTab} - admin - pleasewatch</title></svelte:head>
+<svelte:head><title>{title} - pleasewatch</title></svelte:head>
 
 {#if me}
-    <TopBar user={me} back={true} />
-
-    <div class="max-w-6xl mx-auto px-4 sm:px-8 py-6 text-gray-100">
-        <div class="pw-admin-tabs-mobile">
-            <select
-                class="pw-admin-tab-select"
-                value={activeTab}
-                onchange={(e) => selectTab((e.currentTarget as HTMLSelectElement).value as Tab)}
-                aria-label="section"
-            >
-                {#each tabsList as t}
-                    {@const c = countFor(t.key)}
-                    <option value={t.key}>
-                        {t.label}{c !== null && c > 0 ? ` (${c})` : ''}
-                    </option>
+    <TopBar back />
+    <main class="pw-page">
+        {#if !desk.current}
+            <nav bind:this={sections} aria-label={t('admin.title')}>
+                {#each ADMIN_TABS as item (item.key)}
+                    {@const count = adminCounts.byTab[item.key]}
+                    <a
+                        class="pw-chip"
+                        class:is-active={tab === item.key}
+                        href={adminHref(item.key)}
+                        aria-current={tab === item.key ? 'page' : undefined}
+                    >
+                        <Icon name={item.icon} class="w-[18px] h-[18px]" />{t(item.label)}
+                        {#if count}<span class="pw-chip-n">{count}</span>{/if}
+                    </a>
                 {/each}
-            </select>
-            <Icon name="chevron-down" class="pw-admin-tab-caret" strokeWidth={2} />
-        </div>
-
-        <div class="pw-admin-tabs-desktop">
-            {#each tabsList as t}
-                {@const c = countFor(t.key)}
-                <button
-                    class="pw-admin-tab"
-                    class:is-active={activeTab === t.key}
-                    onclick={() => selectTab(t.key)}
-                    type="button"
-                >
-                    {t.label}
-                    {#if c !== null && c > 0}
-                        <span class="pw-admin-tab-count">{c}</span>
-                    {/if}
-                </button>
-            {/each}
-        </div>
-
-        {#if loading}
-            <div class="flex items-center justify-center py-20">
-                <div class="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-primary-500"></div>
-            </div>
-        {:else if activeTab === 'dashboard'}
-            <AdminDashboardPanel onCount={(count) => setTabCount('dashboard', count)} />
-        {:else if activeTab === 'storage'}
-            <AdminStoragePanel onCount={(count) => setTabCount('storage', count)} />
-        {:else if activeTab === 'leaderboard'}
-            <AdminLeaderboardPanel onCount={(count) => setTabCount('leaderboard', count)} />
-        {:else if activeTab === 'pending'}
-            <AdminPendingUsersPanel onCount={(count) => setTabCount('pending', count)} />
-        {:else if activeTab === 'users'}
-            <AdminUsersPanel {me} onCount={(count) => setTabCount('users', count)} />
-        {:else if activeTab === 'downloads'}
-            <AdminDownloadsPanel onCount={(count) => setTabCount('downloads', count)} />
-        {:else if activeTab === 'clips'}
-            <AdminClipsPanel onCount={(count) => setTabCount('clips', count)} />
-        {:else if activeTab === 'logs'}
-            <AdminLogsPanel onCount={(count) => setTabCount('logs', count)} />
-        {:else if activeTab === 'settings'}
-            <AdminSettingsPanel />
+            </nav>
         {/if}
-    </div>
+        <div class="pw-section pw-section-tight">
+            <h1>{title}</h1>
+            {#key tab}<div class="panel">
+                    {#if Panel}<Panel />{:else}<AdminUsersPanel {me} />{/if}
+                </div>{/key}
+        </div>
+    </main>
 {/if}
+
+<style>
+    nav {
+        display: flex;
+        gap: 4px;
+        padding: 0 var(--pw-gutter) 12px;
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+    nav a {
+        text-decoration: none;
+    }
+    h1 {
+        margin: 6px 0 18px;
+        font-size: 28px;
+        font-weight: 600;
+        letter-spacing: -0.035em;
+    }
+    .panel {
+        animation: pw-fade-up var(--pw-medium) var(--pw-ease);
+    }
+</style>

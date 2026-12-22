@@ -1,7 +1,8 @@
 <script lang="ts">
     import { onMount, onDestroy, tick, untrack } from 'svelte';
     import { fly, fade } from 'svelte/transition';
-    import Hls from 'hls.js';
+    import type Hls from 'hls.js';
+    import { loadHls } from '#lib/lazyPlayer.ts';
     import type { MediaSubtitle, EpisodeRecord, TmdbEpisode } from '#lib/types.ts';
     import { api } from '#lib/api.ts';
     import EpisodeDrawer from './player/EpisodeDrawer.svelte';
@@ -14,16 +15,21 @@
     import CreditsOverlay from './player/CreditsOverlay.svelte';
     import LearnWord from './player/LearnWord.svelte';
     import { learn } from '#lib/learn.svelte.ts';
-    import { bcp47Of, iso1Of } from '#lib/langs.ts';
+    import { bcp47Of, englishName, iso1Of } from '#lib/langs.ts';
+    import { i18n, plural, t, UI_LANGS } from '#lib/i18n.svelte.ts';
+    import { MOTION } from '#lib/motion.ts';
+    import { tellError } from '#lib/notices.svelte.ts';
+    import { fmtDelay, fmtSpeed, HOLD_SPEED, SPEED, type PanelName } from '#lib/player.ts';
+    import CueBar from './player/CueBar.svelte';
+    import CueButton from './player/CueButton.svelte';
 
-    import Icon from './Icon.svelte';
+    import Icon, { type IconName } from './Icon.svelte';
 
     import {
         watchTogether,
         setRemoteCallbacks,
         setOnChatMessage,
         joinSession,
-        createSession,
         leaveSession,
         sendPlay,
         sendPause,
@@ -33,7 +39,6 @@
         expectedPosition
     } from '#lib/stores/watchTogether.ts';
     import type { ChatMessage } from '#lib/stores/watchTogether.ts';
-    import { t, lang as uiLang } from '#lib/i18n.ts';
 
     let {
         src,
@@ -113,10 +118,10 @@
     let controlsTimer: ReturnType<typeof setTimeout>;
     let isFullscreen = $state(false);
     const isIPhone = typeof navigator !== 'undefined' && /iPhone|iPod/.test(navigator.userAgent);
-    let showEpisodeDrawer = $state(false);
-    let showSubtitlePicker = $state(false);
-    let showSettings = $state(false);
-    let showSource = $state(false);
+    let panel = $state<PanelName | null>(null);
+    /** The chat is drawn over a playing picture, the other panels hold the controls on screen. */
+    const menuOpen = $derived(panel !== null && panel !== 'chat');
+    const showChat = $derived(panel === 'chat');
     let levels = $state<{ i: number; label: string; meta: string }[]>([]);
     let activeLevel = $state(-1);
     let showVolume = $state(false);
@@ -147,8 +152,7 @@
     let clipEnd = $state(0);
     let clipCreating = $state(false);
     let clipUrl = $state('');
-    let clipShowResult = $state(false);
-    let showChat = $state(false);
+    let clipFailed = $state(false);
     let chatInput = $state('');
     let unreadCount = $state(0);
     let chatToasts = $state<ChatMessage[]>([]);
@@ -181,7 +185,7 @@
         if (!mediaId || aiTranslating) return;
         aiTranslating = true;
         aiTranslateErr = null;
-        subJobLabel = `Translating to ${subSearchLang.toUpperCase()} with AI`;
+        subJobLabel = t('player.sub_translating');
         try {
             const sub = await api.aiTranslateSub(mediaId, subSearchLang);
             subtitles = await api.listSubtitles(mediaId);
@@ -191,7 +195,7 @@
             subSearchResults = [];
         } catch (e: any) {
             console.error('[subs] ai translate failed:', e);
-            aiTranslateErr = e?.message || 'translate failed';
+            aiTranslateErr = e?.message || String(e);
         } finally {
             aiTranslating = false;
             subJobLabel = null;
@@ -211,7 +215,6 @@
     let syncErr = $state<string | null>(null);
     let seeking = $state(false);
     let seekPreviewTime = $state(0);
-    let seekPreviewX = $state(0);
     let seekHovering = $state(false);
     let showPlayFlash = $state<'play' | 'pause' | null>(null);
     let layoutMode = $state<'auto' | 'mobile' | 'desktop'>(
@@ -243,7 +246,6 @@
               ? false
               : windowWidth < 640 || (isTouch && Math.min(windowWidth, windowHeight) < 500)
     );
-    let compactHeader = $derived(isMobile || isIPhone || (isTouch && Math.min(windowWidth, windowHeight) < 500));
     let introSkipped = $state(false);
     let showSkipIntro = $derived(
         !introSkipped &&
@@ -315,12 +317,18 @@
         layoutMode = mode;
         localStorage.setItem('player-layout-mode', mode);
     }
-    function toggleEpisodeDrawer() {
-        showEpisodeDrawer = !showEpisodeDrawer;
-        showSettings = false;
-        showSubtitlePicker = false;
+    function togglePanel(name: PanelName) {
+        panel = panel === name ? null : name;
         resetControlsTimer();
+        if (panel !== 'chat') return;
+        unreadCount = 0;
+        chatToasts = [];
+        setTimeout(() => {
+            chatScrollEl?.scrollTo(0, chatScrollEl.scrollHeight);
+            chatInputEl?.focus({ preventScroll: true });
+        }, MOTION.medium);
     }
+    const closePanel = () => (panel = null);
     let showNextOverlay = $state(false);
     let nextEpisodeDismissed = $state(false);
     let nextCountdown = $state(5);
@@ -715,7 +723,7 @@
         selectedAudioIndex = 0;
         setDub(0);
         if (isHls(src)) {
-            attachHls(videoEl, src);
+            void attachHls(videoEl, src);
             srcSwitching = false;
             return;
         }
@@ -743,12 +751,26 @@
         if (Number.isFinite(edge) && edge - el.currentTime > 2) el.currentTime = edge;
     }
 
-    function attachHls(el: HTMLVideoElement, url: string) {
-        if (!Hls.isSupported()) {
-            el.src = url;
-            el.play().catch(() => {});
+    function playNative(el: HTMLVideoElement, url: string) {
+        el.src = url;
+        el.play().catch(() => {});
+    }
+
+    async function attachHls(el: HTMLVideoElement, url: string) {
+        // iPhones without media source support play these streams themselves
+        if (!('MediaSource' in window) && !('ManagedMediaSource' in window)) return playNative(el, url);
+        let Hls;
+        try {
+            Hls = (await loadHls()).default;
+        } catch (e) {
+            console.error('[player] stream library could not be loaded', e);
+            onStreamError?.();
             return;
         }
+        // The player was closed or the source changed during the download
+        if (videoEl !== el || src !== url) return;
+        if (!Hls.isSupported()) return playNative(el, url);
+        const { Events, ErrorTypes } = Hls;
         const h = new Hls({
             lowLatencyMode: false,
             liveSyncDurationCount: 2,
@@ -760,32 +782,32 @@
         hls = h;
         levels = [];
         activeLevel = -1;
-        h.on(Hls.Events.MANIFEST_PARSED, () => {
+        h.on(Events.MANIFEST_PARSED, () => {
             levels = h.levels.map((l, i) => ({
                 i,
                 label: l.height ? `${l.height}p` : `${Math.round((l.bitrate ?? 0) / 1000)}k`,
                 meta: l.bitrate ? `${(l.bitrate / 1e6).toFixed(1)} Mbps` : ''
             }));
         });
-        h.on(Hls.Events.LEVEL_SWITCHED, (_, d) => {
+        h.on(Events.LEVEL_SWITCHED, (_, d) => {
             activeLevel = h.autoLevelEnabled ? -1 : d.level;
         });
         let netRetries = 0;
         let backoff: ReturnType<typeof setTimeout> | null = null;
-        h.on(Hls.Events.FRAG_BUFFERED, () => {
+        h.on(Events.FRAG_BUFFERED, () => {
             netRetries = 0;
         });
-        h.on(Hls.Events.ERROR, (_, data) => {
+        h.on(Events.ERROR, (_, data) => {
             if (!data.fatal) return;
             console.warn('[player] fatal hls error', data.type, data.details);
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            if (data.type === ErrorTypes.NETWORK_ERROR) {
                 if (++netRetries > 6) {
                     onStreamError?.();
                     return;
                 }
                 if (backoff) clearTimeout(backoff);
                 backoff = setTimeout(() => h.startLoad(), Math.min(800 * netRetries, 4000));
-            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) h.recoverMediaError();
+            } else if (data.type === ErrorTypes.MEDIA_ERROR) h.recoverMediaError();
             else onStreamError?.();
         });
         h.loadSource(url);
@@ -996,38 +1018,34 @@
         try {
             const actualMediaId = showMediaId || mediaId;
             const episodeId = showMediaId ? mediaId : undefined;
-            const code = await createSession(actualMediaId, episodeId);
+            const { code } = await api.createParty(actualMediaId, episodeId);
             shareCode = code;
             showShareModal = true;
             const hostName = (localStorage.getItem('party-name') || 'Host').trim() || 'Host';
             joinSession(code, hostName, true, videoEl?.currentTime ?? 0);
         } catch (e) {
-            console.error('[party] create session failed:', e);
+            tellError(e, t('player.party_failed'));
         }
     }
 
-    function copyShareLink() {
-        const link = `${window.location.origin}/party/${shareCode}`;
-        navigator.clipboard.writeText(link).catch(() => {});
-    }
     function enterClipMode() {
         clipMode = true;
         clipStart = currentTime;
         clipEnd = Math.min(duration, currentTime + 15);
         clipUrl = '';
-        clipShowResult = false;
+        clipFailed = false;
         if (videoEl) videoEl.pause();
         playing = false;
     }
 
     function exitClipMode() {
         clipMode = false;
-        clipShowResult = false;
     }
 
     async function createClip() {
         if (clipEnd <= clipStart) return;
         clipCreating = true;
+        clipFailed = false;
         try {
             const result = await api.createClip({
                 media_id: showMediaId || mediaId,
@@ -1037,19 +1055,12 @@
                 subtitle_id: null
             });
             clipUrl = `${window.location.origin}${result.url}.mp4`;
-            clipShowResult = true;
         } catch (e) {
             console.error('[clip] create failed:', e);
+            clipFailed = true;
         } finally {
             clipCreating = false;
         }
-    }
-
-    async function copyClipLink() {
-        try {
-            await navigator.clipboard.writeText(clipUrl);
-        } catch {}
-        exitClipMode();
     }
 
     function handleSendChat() {
@@ -1058,23 +1069,6 @@
         chatInput = '';
     }
 
-    function openChat() {
-        if (showChat) {
-            showChat = false;
-            return;
-        }
-        showChat = true;
-        showSettings = false;
-        showSubtitlePicker = false;
-        showEpisodeDrawer = false;
-        unreadCount = 0;
-        chatToasts = [];
-        resetControlsTimer();
-        setTimeout(() => {
-            chatScrollEl?.scrollTo(0, chatScrollEl.scrollHeight);
-            chatInputEl?.focus({ preventScroll: true });
-        }, 60);
-    }
     function onSubFileSelect(e: Event) {
         const input = e.target as HTMLInputElement;
         const file = input.files?.[0];
@@ -1096,7 +1090,7 @@
             subUploadFile = null;
             subUploadLabel = '';
         } catch (e) {
-            console.error('[subs] upload failed:', e);
+            tellError(e, t('player.sub_upload_failed'));
         } finally {
             subUploading = false;
         }
@@ -1114,7 +1108,7 @@
                 subCacheBust++;
             } else if (selectedSubIndex > index) selectedSubIndex--;
         } catch (e) {
-            console.error('[subs] delete failed:', e);
+            tellError(e, t('player.sub_delete_failed'));
         }
     }
 
@@ -1158,28 +1152,13 @@
     async function downloadSubResult(result: import('#lib/types.ts').SubSearchResult) {
         if (!mediaId) return;
         subDownloading = result.url;
-        subJobLabel = 'Fetching subtitle';
+        subJobLabel = t('player.job.fetch');
         const stageTimer = setTimeout(() => {
-            subJobLabel = 'Syncing to audio';
+            subJobLabel = t('player.job.sync');
         }, 2500);
         try {
-            const langNames: Record<string, string> = {
-                en: 'English',
-                pl: 'Polish',
-                ar: 'Arabic',
-                es: 'Spanish',
-                fr: 'French',
-                de: 'German',
-                ja: 'Japanese',
-                ko: 'Korean',
-                pt: 'Portuguese',
-                ru: 'Russian',
-                zh: 'Chinese',
-                tr: 'Turkish',
-                it: 'Italian'
-            };
             const lang = result.language.toLowerCase();
-            const label = `${langNames[lang] || result.language}${result.source ? ` (${result.source})` : ''}`;
+            const label = `${englishName(iso1Of(lang) ?? lang)}${result.source ? ` (${result.source})` : ''}`;
             const newSub = await api.downloadSubtitle(mediaId, result.url, lang, label);
             subtitles = [...subtitles, newSub];
             subCacheBust++;
@@ -1188,7 +1167,7 @@
             await new Promise((r) => setTimeout(r, 100));
             selectSubtitle(subtitles.length - 1);
         } catch (e) {
-            console.error('[subs] download failed:', e);
+            tellError(e, t('player.sub_download_failed'));
         } finally {
             clearTimeout(stageTimer);
             subDownloading = null;
@@ -1313,13 +1292,10 @@
     function resetControlsTimer() {
         controlsVisible = true;
         clearTimeout(controlsTimer);
-        if (playing && !showSubtitlePicker && !showEpisodeDrawer && !showVolume && !showSettings) {
+        if (playing && !menuOpen && !showVolume) {
             controlsTimer = setTimeout(
                 () => {
                     controlsVisible = false;
-                    showSubtitlePicker = false;
-                    showSettings = false;
-                    showEpisodeDrawer = false;
                 },
                 isMobile ? 3500 : 3000
             );
@@ -1372,10 +1348,8 @@
     function onSeekBarHover(e: MouseEvent) {
         if (live || !seekTrackEl || !seekBarEl || !controlsVisible) return;
         const trackRect = seekTrackEl.getBoundingClientRect();
-        const barRect = seekBarEl.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (e.clientX - trackRect.left) / trackRect.width));
         seekPreviewTime = ratio * duration;
-        seekPreviewX = e.clientX - barRect.left;
         seekHovering = true;
     }
 
@@ -1454,39 +1428,6 @@
         setDub(index);
     }
 
-    function langName(code: string): string {
-        const map: Record<string, string> = {
-            en: 'English',
-            eng: 'English',
-            ja: 'Japanese',
-            jpn: 'Japanese',
-            jap: 'Japanese',
-            pl: 'Polish',
-            pol: 'Polish',
-            es: 'Spanish',
-            spa: 'Spanish',
-            fr: 'French',
-            fra: 'French',
-            fre: 'French',
-            de: 'German',
-            ger: 'German',
-            deu: 'German',
-            it: 'Italian',
-            ita: 'Italian',
-            pt: 'Portuguese',
-            por: 'Portuguese',
-            ru: 'Russian',
-            rus: 'Russian',
-            zh: 'Chinese',
-            chi: 'Chinese',
-            zho: 'Chinese',
-            ko: 'Korean',
-            kor: 'Korean',
-            ar: 'Arabic',
-            ara: 'Arabic'
-        };
-        return map[code?.toLowerCase()] || code;
-    }
     let activeCueLines = $state<string[]>([]);
 
     function currentSubTrack(index = selectedSubIndex): TextTrack | null {
@@ -1694,11 +1635,10 @@
     });
     const learnOn = $derived(learnMode && !!learnLang);
     /** language of the explanations: the second track's, else the interface's */
-    const glossLang = $derived(
-        (secondSubIndex >= 0 && secondSubIndex !== selectedSubIndex
-            ? iso1Of(subtitles[secondSubIndex]?.language)
-            : null) ?? $uiLang.toLowerCase()
-    );
+    const glossLang = $derived.by(() => {
+        const second = secondSubIndex === selectedSubIndex ? null : iso1Of(subtitles[secondSubIndex]?.language);
+        return second && UI_LANGS.includes(second) ? second : i18n.lang.toLowerCase();
+    });
     let learnWord = $state<string | null>(null);
     let revealSecond = $state(false);
     let pauseAtEnd: number | null = null;
@@ -1900,7 +1840,7 @@
         } else {
             localStorage.setItem('player-sub-label', '__off__');
         }
-        showSubtitlePicker = false;
+        if (panel === 'subs') closePanel();
         resetControlsTimer();
     }
     function triggerNextEpisode() {
@@ -2067,8 +2007,7 @@
                 break;
             case 'Escape':
                 if (learnWord) learnWord = null;
-                else if (showEpisodeDrawer) showEpisodeDrawer = false;
-                else if (showSubtitlePicker) showSubtitlePicker = false;
+                else if (panel) closePanel();
                 else if (isFullscreen) document.exitFullscreen?.();
                 break;
         }
@@ -2141,14 +2080,14 @@
 
     function adjustSpeed(delta: number) {
         const next = Math.round((currentSpeed + delta) * 100) / 100;
-        setSpeed(Math.max(0.25, Math.min(4, next)));
+        setSpeed(Math.max(SPEED.min, Math.min(SPEED.max, next)));
     }
 
     function startHoldSpeed() {
         if (!videoEl || holdSpeedActive) return;
         if (videoEl.paused) videoEl.play();
         savedPlaybackRate = currentSpeed;
-        videoEl.playbackRate = 2;
+        videoEl.playbackRate = HOLD_SPEED;
         holdSpeedActive = true;
         holdSpeedUsed = true;
     }
@@ -2164,7 +2103,7 @@
     function onContainerTouchStart(e: TouchEvent) {
         const target = e.target as HTMLElement;
         if (target.closest('button, input, select, a')) return;
-        if (showSubtitlePicker || showSettings || showEpisodeDrawer) return;
+        if (menuOpen) return;
         if (showNextOverlay || videoEl?.ended) return;
         holdSpeedUsed = false;
         clearTimeout(holdSpeedTimer);
@@ -2191,7 +2130,7 @@
 
     function showSkipFlash(side: 'left' | 'right', total: number) {
         skipFlashSide = side;
-        skipFlash = `${side === 'left' ? '-' : '+'}${total}s`;
+        skipFlash = `${side === 'left' ? '−' : '+'}${total} s`;
         clearTimeout(skipFlashTimer);
         skipFlashTimer = setTimeout(() => {
             skipFlash = null;
@@ -2207,7 +2146,7 @@
         }
         const target = e.target as HTMLElement;
         if (target.closest('button, input, select, a')) return;
-        if (showSubtitlePicker || showSettings || showEpisodeDrawer) return;
+        if (menuOpen) return;
         if (showNextOverlay || videoEl?.ended) {
             showControlsNow();
             return;
@@ -2226,7 +2165,7 @@
             clearTimeout(singleTapTimer);
             if (side === 'left') skip(-skipDuration);
             else skip(skipDuration);
-            showSkipFlash(side, tapCount * 5);
+            showSkipFlash(side, tapCount * skipDuration);
             lastTapTime = now;
         } else if (now - lastTapTime < 400) {
             tapCount = 1;
@@ -2234,7 +2173,7 @@
             clearTimeout(singleTapTimer);
             if (side === 'left') skip(-skipDuration);
             else skip(skipDuration);
-            showSkipFlash(side, 5);
+            showSkipFlash(side, skipDuration);
             lastTapTime = now;
         } else {
             tapCount = 0;
@@ -2345,6 +2284,30 @@
 
     const releaseTags = $derived(parseReleaseTags(releaseName));
 
+    type Tool = { icon: IconName; label: string; run: () => void; panel?: PanelName; lit?: boolean; dot?: boolean };
+    const party = $derived($watchTogether.active);
+    const following = $derived(onNextEpisode ? nextEpisode() : null);
+    const tools = $derived<Tool[]>([
+        ...(party ? [panelTool('chat', 'chat', 'player.chat', { dot: unreadCount > 0 && !showChat })] : []),
+        ...(episodes.length > 0 ? [panelTool('episodes', 'episodes', 'player.episodes')] : []),
+        panelTool('subs', 'subs', 'player.audio_and_subs', { lit: selectedSubIndex >= 0 }),
+        ...(live ? [panelTool('source', 'cloud', 'live.quality')] : []),
+        panelTool('settings', 'gear', 'player.settings'),
+        {
+            icon: isFullscreen ? 'shrink' : 'expand',
+            label: t(isFullscreen ? 'player.fullscreen_exit' : 'reader.fullscreen'),
+            run: toggleFullscreen
+        }
+    ]);
+
+    function panelTool(name: PanelName, icon: IconName, label: string, extra: Partial<Tool> = {}): Tool {
+        return { icon, label: t(label), panel: name, run: () => togglePanel(name), ...extra };
+    }
+
+    const volumeIcon = $derived<IconName>(
+        muted || volume === 0 ? 'volume-off' : volume < 0.5 ? 'volume-low' : 'volume-high'
+    );
+
     let progressPct = $derived(live ? 100 : duration > 0 ? (currentTime / duration) * 100 : 0);
     let bufferedPct = $derived(live ? 100 : duration > 0 ? (buffered / duration) * 100 : 0);
     let lastSrc = $state('');
@@ -2380,7 +2343,7 @@
         }
     });
     $effect(() => {
-        if (showSubtitlePicker || showSettings || showEpisodeDrawer) {
+        if (menuOpen) {
             controlsVisible = true;
             clearTimeout(controlsTimer);
         }
@@ -2397,10 +2360,10 @@
 <div
     bind:this={containerEl}
     role="application"
-    aria-label="video player"
-    class="pw-pl-root fixed inset-0 z-50 bg-black overflow-hidden select-none group/player layout-{layoutMode} {controlsVisible
-        ? ''
-        : 'cursor-none'}"
+    aria-label={episodeLabel ?? title}
+    class="pw-pl-root fixed inset-0 z-(--pw-z-screen) bg-black overflow-hidden select-none group/player {isMobile
+        ? 'compact'
+        : ''} {controlsVisible ? '' : 'cursor-none'}"
     style="height: 100dvh;"
     onmousemove={onContainerMouseMove}
     onmouseleave={onContainerMouseLeave}
@@ -2450,72 +2413,25 @@
         {/key}
     </video>
     {#if partyOn && $watchTogether.wait && $watchTogether.waiting.length > 0}
-        <div class="absolute top-4 inset-x-0 flex justify-center pointer-events-none z-20">
-            <span class="bg-black/65 rounded-full px-3 py-1 text-xs text-white/85">
-                {$t('player.waiting_for', { names: $watchTogether.waiting.join(', ') })}
-            </span>
-        </div>
+        <p class="note">{t('player.waiting_for', { names: $watchTogether.waiting.join(', ') })}</p>
     {/if}
-    {#if waiting && !controlsVisible}
-        <div
-            class="absolute inset-0 flex items-center justify-center pointer-events-none z-10"
-            style="bottom: {isMobile ? '15%' : '0'}"
-        >
-            <div class="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-white"></div>
-        </div>
-    {/if}
-    {#if skipFlash}
-        <div
-            class="absolute inset-0 flex items-center pointer-events-none z-10 {skipFlashSide === 'left'
-                ? 'justify-start pl-16 sm:pl-20'
-                : 'justify-end pr-16 sm:pr-20'}"
-            style="bottom: {isMobile ? '15%' : '0'}"
-        >
-            <div class="bg-black/60 backdrop-blur-sm rounded-full px-5 py-2.5">
-                <span class="text-white text-lg font-bold">{skipFlash}</span>
-            </div>
-        </div>
-    {/if}
+    {#if waiting && !controlsVisible}<span class="spin" aria-hidden="true"></span>{/if}
+    {#if skipFlash}<p class="skipped at-{skipFlashSide}">{skipFlash}</p>{/if}
     {#if holdSpeedActive}
-        <div class="absolute left-1/2 -translate-x-1/2 pointer-events-none z-10 {isMobile ? 'top-8' : 'top-20'}">
-            <div class="bg-black/40 rounded-full px-4 py-1.5 flex items-center gap-2">
-                <Icon name="skip-fast" class="w-4 h-4 text-white" />
-                <span class="text-white text-sm font-bold">2x</span>
-            </div>
-        </div>
+        <p class="note"><Icon name="skip-fast" class="w-4 h-4" />{fmtSpeed(HOLD_SPEED)}</p>
     {/if}
     {#if showPlayFlash}
-        <div
-            class="absolute inset-0 flex items-center justify-center pointer-events-none z-10"
-            style="bottom: {isMobile ? '15%' : '0'}"
-        >
-            <div class="w-20 h-20 bg-black/40 rounded-full flex items-center justify-center animate-ping-once">
-                {#if showPlayFlash === 'play'}
-                    <Icon name="play" class="w-10 h-10 text-white ml-1" />
-                {:else}
-                    <Icon name="pause" class="w-10 h-10 text-white" />
-                {/if}
-            </div>
-        </div>
+        <span class="flash" aria-hidden="true"><Icon name={showPlayFlash} class="w-10 h-10" /></span>
     {/if}
     {#if showSkipIntro}
-        <button
-            onclick={skipIntro}
-            class="pw-skip-intro absolute bottom-28 sm:bottom-32 right-4 sm:right-10 z-[25]"
-            in:fly={{ y: 20, duration: 220 }}
-            out:fade={{ duration: 150 }}
-        >
-            <span class="pw-skip-intro-text">SKIP INTRO</span>
-            <svg class="pw-skip-intro-icon" fill="currentColor" viewBox="0 0 24 24"
-                ><path d="M5 4l10 8-10 8V4zm12 0h2v16h-2V4z" /></svg
-            >
-        </button>
+        <CueBar><CueButton icon="skip-fast" label={t('player.skip_intro')} onClick={skipIntro} /></CueBar>
     {/if}
     <div
         class="absolute inset-0 z-[5]"
         role="button"
         tabindex="-1"
-        aria-label="toggle playback"
+        aria-label={t('player.toggle')}
+        data-area
         onclick={onVideoAreaClick}
         onkeydown={onVideoAreaKeydown}
         onmousedown={onVideoAreaMouseDown}
@@ -2566,84 +2482,35 @@
             {/each}
         </div>
     {/if}
-    <div
-        class="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none transition-opacity duration-300
-			{controlsVisible ? 'opacity-100' : 'opacity-0 [&>*]:pointer-events-none'}"
-    >
-        <div
-            class="pw-pl-top bg-gradient-to-b from-black/80 via-black/40 to-transparent pointer-events-auto {compactHeader
-                ? 'is-compact px-2.5 pb-6'
-                : 'px-4 sm:px-10 pb-16'}"
-        >
-            <div class="flex items-center {compactHeader ? 'gap-2' : 'gap-3'}">
-                {#if onBack}
-                    <button
-                        onclick={onBack}
-                        class="text-white/90 hover:text-white transition-colors flex-shrink-0"
-                        aria-label="back"
-                    >
-                        <Icon name="chevron-left" class="w-5 h-5" />
-                    </button>
-                {/if}
-                {#if posterUrl}
-                    <img
-                        src={posterUrl.replace('/w500/', '/w185/')}
-                        alt=""
-                        class="pw-tb-poster"
-                        class:is-mobile={compactHeader}
-                        decoding="async"
-                    />
-                {/if}
-                <div class="flex-1 min-w-0">
-                    <p
-                        class="text-white font-semibold truncate leading-tight {compactHeader
-                            ? 'text-[11px]'
-                            : 'text-[15px] sm:text-base'}"
-                    >
-                        {episodeLabel ?? title}
-                    </p>
-                    {#if releaseTags.length > 0}
-                        <div class="mt-0.5 flex flex-wrap items-center gap-0.5">
-                            {#each releaseTags as tag}
-                                <span class="pw-tb-chip" class:is-mobile={compactHeader}>{tag}</span>
-                            {/each}
-                        </div>
-                    {/if}
-                </div>
-                {#if $watchTogether.active}
-                    <div class="flex-shrink-0">
-                        <div
-                            class="flex items-center gap-1.5 bg-green-500/20 border border-green-500/30 rounded-full py-1 {compactHeader
-                                ? 'px-1.5'
-                                : 'px-2 sm:px-2.5'}"
-                        >
-                            <div
-                                class="bg-green-400 rounded-full animate-pulse {compactHeader
-                                    ? 'w-1.5 h-1.5'
-                                    : 'w-1.5 h-1.5 sm:w-2 sm:h-2'}"
-                            ></div>
-                            <span class="text-green-400 text-[10px] font-medium">{$watchTogether.participants}</span>
-                        </div>
-                    </div>
-                {/if}
+    <div class="controls" class:off={!controlsVisible}>
+        <header>
+            {#if onBack}
+                <button class="ctl" onclick={onBack} aria-label={t('common.back')} title={t('common.back')}>
+                    <Icon name="chevron-left" class="w-6 h-6" strokeWidth={2} />
+                </button>
+            {/if}
+            {#if posterUrl}<img src={posterUrl.replace('/w500/', '/w185/')} alt="" decoding="async" />{/if}
+            <div class="what">
+                <h1>{episodeLabel ?? title}</h1>
+                {#if releaseTags.length > 0}<p>{releaseTags.join(' · ')}</p>{/if}
             </div>
-        </div>
-        <div class="sm:hidden mob-flex"></div>
-        <!-- the fade above the controls lets the mouse through to the subtitles under it -->
-        <div
-            class="bg-gradient-to-t from-black/90 via-black/50 to-transparent pt-4 sm:pt-20 pointer-events-none {controlsVisible
-                ? '[&>*]:pointer-events-auto'
-                : ''}"
-        >
+            {#if party}
+                <span class="people" title={plural('player.watching', $watchTogether.participants)}>
+                    <i></i>{$watchTogether.participants}
+                </span>
+            {/if}
+        </header>
+        <!-- The fade above the controls lets the mouse through to the subtitles under it -->
+        <footer>
             <div
                 bind:this={seekBarEl}
-                class="px-4 sm:px-10 pb-1 sm:pb-2 group/seek cursor-pointer relative"
+                class="seek"
                 role="slider"
-                aria-label="seek"
+                aria-label={t('player.seek')}
                 aria-valuemin="0"
                 aria-valuemax={Math.max(0, Math.floor(duration))}
                 aria-valuenow={Math.max(0, Math.floor(currentTime))}
-                aria-valuetext={live ? 'live' : `${fmt(currentTime)} / ${fmt(duration)}`}
+                aria-valuetext={live ? t('player.live') : `${fmt(currentTime)} / ${fmt(duration)}`}
                 tabindex="0"
                 onmousedown={onSeekBarMouseDown}
                 onmousemove={onSeekBarHover}
@@ -2652,338 +2519,100 @@
                 ontouchmove={onSeekBarTouch}
                 onkeydown={onSeekBarKeydown}
             >
-                {#if seekHovering && duration > 0}
-                    {@const clampedX = Math.max(30, Math.min(seekPreviewX, (seekBarEl?.clientWidth || 0) - 30))}
-                    <div
-                        class="absolute bottom-full mb-3 pointer-events-none"
-                        style="left: {clampedX}px; transform: translateX(-50%);"
-                    >
-                        <span
-                            class="bg-black/80 backdrop-blur-sm text-white text-xs font-mono font-medium px-2.5 py-1 rounded-lg shadow-lg ring-1 ring-white/10"
+                <div bind:this={seekTrackEl} class="track">
+                    <i class="buffered" style:width="{bufferedPct}%"></i>
+                    <i class="played" style:width="{progressPct}%"></i>
+                    {#if seekHovering && duration > 0}
+                        <span class="peek" style:left="{(seekPreviewTime / duration) * 100}%"
+                            >{fmt(seekPreviewTime)}</span
                         >
-                            {fmt(seekPreviewTime)}
-                        </span>
-                    </div>
+                    {/if}
+                </div>
+            </div>
+            <div class="bar">
+                <button class="ctl big wide" onclick={togglePlay} aria-label={t('player.toggle')}>
+                    <Icon name={playing ? 'pause' : 'play'} class="w-7 h-7" />
+                </button>
+                {#if following}
+                    <button
+                        class="ctl wide"
+                        onclick={playNextNow}
+                        aria-label={t('player.next_episode')}
+                        title={t('player.next_episode')}
+                    >
+                        <Icon name="next-track" class="w-6 h-6" />
+                    </button>
                 {/if}
-
                 <div
-                    bind:this={seekTrackEl}
-                    class="relative h-1 group-hover/seek:h-2 transition-all bg-white/20 rounded-full"
+                    class="volume wide"
+                    class:open={showVolume}
+                    role="group"
+                    aria-label={t('player.volume')}
+                    onmouseenter={() => (showVolume = true)}
+                    onmouseleave={() => {
+                        if (!volumeDragging) showVolume = false;
+                    }}
                 >
-                    <div class="absolute inset-y-0 left-0 bg-white/30 rounded-full" style="width: {bufferedPct}%"></div>
-                    <div class="absolute inset-y-0 left-0 bg-primary-500 rounded-full" style="width: {progressPct}%">
-                        <div
-                            class="absolute right-0 top-1/2 -translate-y-1/2 w-4 h-4 bg-primary-400 rounded-full opacity-100 sm:opacity-0 group-hover/seek:opacity-100 transition-opacity shadow-lg"
-                        ></div>
-                    </div>
-                    {#if seekHovering}
-                        <div
-                            class="absolute top-1/2 -translate-y-1/2 w-0.5 h-4 bg-white/50 pointer-events-none"
-                            style="left: {(seekPreviewTime / duration) * 100}%"
-                        ></div>
-                    {/if}
-                </div>
-            </div>
-            <div class="flex justify-between items-center px-5 sm:hidden mob-flex">
-                {#if live}
-                    <span
-                        class="flex items-center gap-1.5 text-white/80 text-[10px] font-mono font-bold tracking-wider"
+                    <button class="ctl" onclick={toggleMute} aria-label={t('player.mute')} aria-pressed={muted}>
+                        <Icon name={volumeIcon} class="w-6 h-6" />
+                    </button>
+                    <div
+                        bind:this={volumeBarEl}
+                        class="level"
+                        role="slider"
+                        aria-label={t('player.volume')}
+                        aria-valuemin="0"
+                        aria-valuemax="100"
+                        aria-valuenow={muted ? 0 : Math.round(volume * 100)}
+                        tabindex="0"
+                        onfocus={() => (showVolume = true)}
+                        onblur={() => (showVolume = false)}
+                        onmousedown={onVolumeDragStart}
+                        onclick={onVolumeClick}
+                        onkeydown={onVolumeKeydown}
                     >
-                        <span class="pw-live-dot"></span>LIVE
-                    </span>
+                        <div class="track"><i class="played" style:width="{muted ? 0 : volume * 100}%"></i></div>
+                    </div>
+                </div>
+                {#if live}
+                    <span class="time live"><i></i>{t('player.live')}</span>
                 {:else}
-                    <span class="text-white/50 text-[10px] font-mono">{fmt(currentTime)}</span>
-                    <span class="text-white/30 text-[10px] font-mono">{fmt(duration)}</span>
+                    <span class="time">{fmt(currentTime)}<small>{fmt(duration)}</small></span>
                 {/if}
-            </div>
-            <div class="hidden sm:flex desk-flex items-center gap-6 px-10 pb-5 pt-1">
-                <button onclick={togglePlay} class="text-white hover:text-gray-300 p-1.5">
-                    {#if playing}
-                        <Icon name="pause" class="w-8 h-8" />
-                    {:else}
-                        <Icon name="play" class="w-8 h-8 ml-0.5" />
-                    {/if}
-                </button>
-                {#if onNextEpisode && nextEpisode()}
-                    <button onclick={playNextNow} class="text-white hover:text-gray-300 p-1.5" title="Next Episode">
-                        <Icon name="next-track" class="w-7 h-7" />
-                    </button>
-                {/if}
-                <div class="flex items-center gap-2">
-                    <div
-                        class="relative flex items-center group/vol"
-                        role="group"
-                        aria-label="volume"
-                        onmouseenter={() => {
-                            showVolume = true;
-                        }}
-                        onmouseleave={() => {
-                            if (!volumeDragging) showVolume = false;
-                        }}
-                    >
-                        <button onclick={toggleMute} class="text-white hover:text-gray-300 p-1.5">
-                            {#if muted || volume === 0}
-                                <Icon name="volume-off" class="w-7 h-7" />
-                            {:else if volume < 0.5}
-                                <Icon name="volume-low" class="w-7 h-7" />
-                            {:else}
-                                <Icon name="volume-high" class="w-7 h-7" />
-                            {/if}
-                        </button>
-                        <div
-                            class="overflow-hidden transition-all duration-300 ease-out ml-2 flex items-center {showVolume
-                                ? 'w-36 opacity-100'
-                                : 'w-0 opacity-0'}"
-                        >
-                            <div
-                                bind:this={volumeBarEl}
-                                class="w-24 h-6 flex items-center cursor-pointer px-2"
-                                role="slider"
-                                aria-label="volume"
-                                aria-valuemin="0"
-                                aria-valuemax="100"
-                                aria-valuenow={muted ? 0 : Math.round(volume * 100)}
-                                tabindex="0"
-                                onmousedown={onVolumeDragStart}
-                                onclick={onVolumeClick}
-                                onkeydown={onVolumeKeydown}
-                            >
-                                <div class="w-full h-1.5 bg-gray-600 rounded-full relative overflow-visible">
-                                    <div
-                                        class="h-full bg-primary-500 rounded-full"
-                                        style="width: {muted ? 0 : volume * 100}%"
-                                    ></div>
-                                    <div
-                                        class="absolute top-1/2 w-4 h-4 bg-primary-400 rounded-full shadow-lg pointer-events-none"
-                                        style="left: {muted ? 0 : volume * 100}%; transform: translate(-50%, -50%);"
-                                    ></div>
-                                </div>
-                            </div>
-                            <span class="text-white/70 text-sm font-mono flex-shrink-0 ml-2 tabular-nums"
-                                >{muted ? 0 : Math.round(volume * 100)}%</span
-                            >
-                        </div>
-                    </div>
-                    {#if live}
-                        <span class="flex items-center gap-1.5 text-white text-xs font-mono font-bold tracking-wider">
-                            <span class="pw-live-dot"></span>LIVE
-                        </span>
-                    {:else}
-                        <span class="text-white text-sm font-mono tabular-nums"
-                            >{fmt(currentTime)} / {fmt(duration)}</span
-                        >
-                    {/if}
-                </div>
-                <div class="flex-1"></div>
-                {#if $watchTogether.active}
-                    <div
-                        class="flex items-center gap-1.5 bg-green-500/20 border border-green-500/30 rounded-full px-2.5 py-1"
-                    >
-                        <div class="w-2 h-2 bg-green-400 rounded-full animate-pulse"></div>
-                        <span class="text-green-400 text-sm font-medium">{$watchTogether.participants}</span>
-                    </div>
-                {/if}
-                {#if $watchTogether.active}
-                    <button
-                        onclick={openChat}
-                        class="relative p-2.5 -m-1 rounded-lg transition-all duration-200 {showChat
-                            ? 'text-primary-400 bg-primary-500/15 ring-1 ring-primary-400/30'
-                            : 'text-white hover:text-gray-300 hover:bg-white/5'}"
-                        aria-label="open chat"
-                        title="chat"
-                    >
-                        <Icon name="chat-round" class="w-7 h-7" />
-                        {#if chatToasts.length > 0 && !showChat}
-                            <span
-                                class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-green-400 shadow-[0_0_6px_rgba(74,222,128,0.7)]"
-                            ></span>
-                        {/if}
-                    </button>
-                {/if}
-                {#if episodes.length > 0}
-                    <button
-                        onclick={() => {
-                            toggleEpisodeDrawer();
-                        }}
-                        class="p-2.5 -m-1 rounded-lg transition-all duration-200 {showEpisodeDrawer
-                            ? 'text-primary-400 bg-primary-500/15 ring-1 ring-primary-400/30'
-                            : 'text-white hover:text-gray-300 hover:bg-white/5'}"
-                    >
-                        <Icon name="episodes" class="w-8 h-8" />
-                    </button>
-                {/if}
-                <button
-                    onclick={() => {
-                        showSubtitlePicker = !showSubtitlePicker;
-                        showSettings = false;
-                        showEpisodeDrawer = false;
-                        resetControlsTimer();
-                    }}
-                    class="p-2.5 -m-1 rounded-lg transition-all duration-200 {showSubtitlePicker
-                        ? 'text-primary-400 bg-primary-500/15 ring-1 ring-primary-400/30'
-                        : selectedSubIndex >= 0
-                          ? 'text-primary-400 hover:text-gray-300 hover:bg-white/5'
-                          : 'text-white hover:text-gray-300 hover:bg-white/5'}"
-                >
-                    <Icon name="subs" class="w-8 h-8" />
-                </button>
-                {#if live}
-                    <div class="pw-src-wrap">
-                        <button
-                            onclick={() => {
-                                showSource = !showSource;
-                                showSettings = false;
-                                showSubtitlePicker = false;
-                                resetControlsTimer();
-                            }}
-                            aria-label={$t('live.source')}
-                            class="p-2.5 -m-1 rounded-lg transition-all duration-200 {showSource
-                                ? 'text-primary-400 bg-primary-500/15 ring-1 ring-primary-400/30'
-                                : 'text-white hover:text-gray-300 hover:bg-white/5'}"
-                        >
-                            <svg
-                                width="28"
-                                height="28"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                stroke-width="1.7"
-                                stroke-linecap="round"
-                                stroke-linejoin="round"
-                            >
-                                <path d="M17.5 19a4.5 4.5 0 0 0 .5-8.97A6 6 0 0 0 6.1 10.2 3.9 3.9 0 0 0 6.5 19z" />
-                            </svg>
-                        </button>
-                    </div>
-                {/if}
-                <button
-                    onclick={() => {
-                        showSettings = !showSettings;
-                        showSubtitlePicker = false;
-                        showEpisodeDrawer = false;
-                        resetControlsTimer();
-                    }}
-                    class="p-2.5 -m-1 rounded-lg transition-all duration-200 {showSettings
-                        ? 'settings-open text-primary-400 bg-primary-500/15 ring-1 ring-primary-400/30'
-                        : 'text-white hover:text-gray-300 hover:bg-white/5'}"
-                >
-                    <Icon name="gear" class="w-7 h-7" />
-                </button>
-                <button
-                    onclick={toggleFullscreen}
-                    class="text-white hover:text-gray-300 p-2.5 -m-1 rounded-lg hover:bg-white/5 transition-colors"
-                >
-                    {#if isFullscreen}
-                        <Icon name="fullscreen-enter" class="w-8 h-8" />
-                    {:else}
-                        <Icon name="fullscreen-exit" class="w-8 h-8" />
-                    {/if}
-                </button>
-            </div>
-            <div class="sm:hidden mob-block px-4 pb-1 pt-0">
-                <div class="flex items-center justify-evenly">
-                    {#if episodes.length > 0}
-                        <button
-                            onclick={() => {
-                                toggleEpisodeDrawer();
-                            }}
-                            class="flex flex-col items-center gap-1 text-[11px] py-1.5 px-2 rounded-xl transition-all duration-200 {showEpisodeDrawer
-                                ? 'text-primary-400 bg-primary-500/15'
-                                : 'text-white/90'}"
-                        >
-                            <Icon name="episodes" class="w-6 h-6" />
-                            <span>{$t('player.episodes')}</span>
-                        </button>
-                    {/if}
-                    <button
-                        onclick={() => {
-                            showSubtitlePicker = !showSubtitlePicker;
-                            showSettings = false;
-                            showEpisodeDrawer = false;
-                            resetControlsTimer();
-                        }}
-                        class="flex flex-col items-center gap-1 text-[11px] py-1.5 px-2 rounded-xl transition-all duration-200 {showSubtitlePicker
-                            ? 'text-primary-400 bg-primary-500/15'
-                            : selectedSubIndex >= 0
-                              ? 'text-primary-400'
-                              : 'text-white/90'}"
-                    >
-                        <Icon name="subs" class="w-6 h-6" />
-                        <span>{$t('player.audio_and_subs')}</span>
-                    </button>
-                    <button
-                        onclick={() => {
-                            showSettings = !showSettings;
-                            showSubtitlePicker = false;
-                            showEpisodeDrawer = false;
-                            resetControlsTimer();
-                        }}
-                        class="flex flex-col items-center gap-1 text-[11px] py-1.5 px-2 rounded-xl transition-all duration-200 {showSettings
-                            ? 'settings-open text-primary-400 bg-primary-500/15'
-                            : 'text-white/90'}"
-                    >
-                        <Icon name="gear" class="w-6 h-6" />
-                        <span>{$t('player.settings')}</span>
-                    </button>
-                    {#if $watchTogether.active}
-                        <button
-                            onclick={openChat}
-                            class="relative flex flex-col items-center gap-1 text-[11px] py-1.5 px-2 rounded-xl transition-all duration-200 {showChat
-                                ? 'text-primary-400 bg-primary-500/15'
-                                : 'text-white/90'}"
-                            aria-label="open chat"
-                        >
-                            <Icon name="chat-round" class="w-6 h-6" />
-                            <span>chat</span>
-                            {#if chatToasts.length > 0 && !showChat}
-                                <span class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-green-400"></span>
-                            {/if}
-                        </button>
-                    {/if}
-                    {#if onNextEpisode && nextEpisode()}
-                        <button
-                            onclick={playNextNow}
-                            class="flex flex-col items-center gap-1 text-white/90 text-[11px] py-1.5 px-2"
-                        >
+                <div class="tools">
+                    {#if following}
+                        <button class="ctl slim" onclick={playNextNow}>
                             <Icon name="next-track" class="w-6 h-6" />
-                            <span>Next</span>
+                            <span>{t('player.next')}</span>
                         </button>
                     {/if}
-                    <button
-                        onclick={toggleFullscreen}
-                        class="flex flex-col items-center gap-1 text-white/90 text-[11px] py-1.5 px-2"
-                    >
-                        {#if isFullscreen}
-                            <Icon name="fullscreen-enter" class="w-6 h-6" />
-                        {:else}
-                            <Icon name="fullscreen-exit" class="w-6 h-6" />
-                        {/if}
-                        <span>Fullscreen</span>
-                    </button>
+                    {#each tools as tool (tool.icon)}
+                        <button
+                            class="ctl"
+                            class:lit={tool.lit}
+                            onclick={tool.run}
+                            title={tool.label}
+                            aria-label={tool.label}
+                            aria-expanded={tool.panel ? panel === tool.panel : undefined}
+                        >
+                            <Icon name={tool.icon} class="w-6 h-6" />
+                            <span>{tool.label}</span>
+                            {#if tool.dot}<i></i>{/if}
+                        </button>
+                    {/each}
                 </div>
             </div>
-        </div>
+        </footer>
     </div>
     {#if controlsVisible}
-        <div
-            class="absolute inset-0 flex items-center justify-center z-[22] pointer-events-none sm:hidden mob-flex"
-            style="bottom: 15%"
-        >
-            <button
-                onclick={togglePlay}
-                class="text-white active:scale-90 transition-transform w-16 h-16 flex items-center justify-center pointer-events-auto"
-            >
-                {#if waiting}
-                    <div class="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-white"></div>
-                {:else if playing}
-                    <Icon name="pause" class="w-16 h-16" />
-                {:else}
-                    <Icon name="play" class="w-16 h-16" />
-                {/if}
-            </button>
-        </div>
+        <button class="middle" onclick={togglePlay} aria-label={t('player.toggle')}>
+            {#if waiting}<span class="spin"></span>{:else}<Icon
+                    name={playing ? 'pause' : 'play'}
+                    class="w-12 h-12"
+                />{/if}
+        </button>
     {/if}
-    {#if showSubtitlePicker}
+    {#if panel === 'subs'}
         <AudioSubsPanel
             {isMobile}
             {audioTracks}
@@ -3000,7 +2629,6 @@
             onLearnAutoPause={setLearnAutoPause}
             {syncErr}
             {syncing}
-            {syncMethod}
             bind:subSearchMode
             bind:subSearchLang
             bind:subSearchResults
@@ -3013,9 +2641,7 @@
             {subUploading}
             {aiTranslating}
             {aiTranslateErr}
-            onClose={() => {
-                showSubtitlePicker = false;
-            }}
+            onClose={closePanel}
             onSelectAudio={selectAudio}
             onSelectSubtitle={selectSubtitle}
             onSelectSecondSubtitle={selectSecondSubtitle}
@@ -3027,26 +2653,22 @@
             onUpload={doSubUpload}
             onOpenFile={() => subFileInput?.click()}
         />
-    {/if}
-
-    {#if showSource}
+    {:else if panel === 'source'}
         <LiveSourcePanel
             {isMobile}
-            sourceName={sourceName || 'Alpha'}
+            sourceName={sourceName || t('live.source')}
             {sourceMirrors}
             {levels}
             {activeLevel}
             onPickLevel={pickLevel}
             onReconnect={() => onStreamError?.()}
-            onClose={() => (showSource = false)}
+            onClose={closePanel}
         />
-    {/if}
-
-    {#if showSettings}
+    {:else if panel === 'settings'}
         <PlayerSettingsPanel
             {isMobile}
             {isIPhone}
-            partyActive={$watchTogether.active}
+            partyActive={party}
             {unreadCount}
             {currentSpeed}
             bind:skipDuration
@@ -3063,19 +2685,16 @@
             bind:subBgJoin
             bind:subSync
             bind:subYOffset
-            onClose={() => {
-                showSettings = false;
-            }}
+            onClose={closePanel}
             onClip={enterClipMode}
-            onOpenChat={openChat}
+            onOpenChat={() => togglePanel('chat')}
             onStartParty={startWatchTogether}
             onLeaveParty={leaveSession}
             onSetSpeed={setSpeed}
             onSetVideoFit={setVideoFit}
             onSetLayoutMode={setLayoutMode}
         />
-    {/if}
-    {#if showEpisodeDrawer}
+    {:else if panel === 'episodes'}
         <EpisodeDrawer
             {episodes}
             {currentEpisodeId}
@@ -3085,36 +2704,18 @@
             {tmdbId}
             {episodeProgress}
             {isMobile}
-            onClose={() => {
-                showEpisodeDrawer = false;
-            }}
+            onClose={closePanel}
             onSelect={(ep) => onEpisodeSelect?.(ep)}
         />
     {/if}
     {#if showStillWatching}
-        <div class="absolute inset-0 z-[55] flex items-center justify-center bg-black/80 backdrop-blur-sm">
-            <div class="text-center px-6">
-                <p class="text-white/40 text-lg mb-2">
-                    {$t('player.watching_for_a_while')}
-                </p>
-                <h2 class="text-white text-3xl sm:text-4xl font-bold mb-8">
-                    {$t('player.still_watching')}
-                </h2>
-                <div class="flex items-center justify-center gap-4">
-                    <button
-                        onclick={stillWatchingContinue}
-                        class="bg-white text-black font-semibold text-lg px-8 py-3 rounded-xl hover:bg-gray-200 transition-colors"
-                    >
-                        {$t('player.continue')}
-                    </button>
-                    <button
-                        onclick={stillWatchingStop}
-                        class="bg-white/10 text-white font-medium text-lg px-8 py-3 rounded-xl hover:bg-white/20 transition-colors"
-                    >
-                        {$t('player.stop')}
-                    </button>
-                </div>
-                <p class="text-white/30 text-sm mt-6">{$t('player.pausing_in_2min')}</p>
+        <div class="still" role="dialog" aria-label={t('player.still_watching')}>
+            <h2>{t('player.still_watching')}</h2>
+            <p>{t('player.pausing_in_2min')}</p>
+            <div>
+                <!-- svelte-ignore a11y_autofocus -->
+                <button class="pw-btn is-go" autofocus onclick={stillWatchingContinue}>{t('player.continue')}</button>
+                <button class="pw-btn" onclick={stillWatchingStop}>{t('player.stop')}</button>
             </div>
         </div>
     {:else if showNextOverlay && nextEpisode()}
@@ -3132,116 +2733,473 @@
             onDismiss={() => (creditsDismissed = true)}
         />
     {/if}
-    <ClipPanel
-        {clipMode}
-        bind:clipStart
-        bind:clipEnd
-        {currentTime}
-        {duration}
-        {clipCreating}
-        {clipShowResult}
-        {fmt}
-        onCopyLink={copyClipLink}
-        onExit={exitClipMode}
-        onCreate={createClip}
-    />
-    {#if subJobLabel}
-        <div class="pw-job-pill" role="status" aria-live="polite">
-            <span class="pw-job-spin"></span>
-            <span>{subJobLabel}</span>
-            <span class="pw-job-dots"><span></span><span></span><span></span></span>
-        </div>
+    {#if clipMode}
+        <ClipPanel
+            bind:clipStart
+            bind:clipEnd
+            {clipUrl}
+            {currentTime}
+            {duration}
+            {clipCreating}
+            failed={clipFailed}
+            {fmt}
+            onExit={exitClipMode}
+            onCreate={createClip}
+        />
     {/if}
+    {#if subJobLabel}<p class="note" role="status"><span class="spin"></span>{subJobLabel}</p>{/if}
     {#if subShiftFlash !== null}
-        <div class="pw-sub-shift" role="status" aria-live="polite">
-            <Icon name="list-lines" class="w-3.5 h-3.5" strokeWidth={2} />
-            <span>sub offset: <strong>{subShiftFlash > 0 ? '+' : ''}{subShiftFlash.toFixed(1)}s</strong></span>
-        </div>
+        <p class="note" role="status">{t('player.sync_offset')} <b>{fmtDelay(subShiftFlash)}</b></p>
     {/if}
     <WatchTogetherPanel
         {isMobile}
-        {controlsVisible}
-        {showSettings}
-        {showSubtitlePicker}
-        {showEpisodeDrawer}
+        quiet={!controlsVisible && panel === null}
         {kbOffset}
-        bind:showChat
+        {showChat}
         bind:chatInput
         {chatToasts}
         {shareCode}
         bind:showShareModal
         bind:chatScrollEl
         bind:chatInputEl
-        onOpenChat={openChat}
+        onToggleChat={() => togglePanel('chat')}
         onSendChat={handleSendChat}
-        onCopyShareLink={copyShareLink}
     />
 </div>
 
 <style>
-    .pw-pl-top {
-        padding-top: calc(1rem + env(safe-area-inset-top));
+    .controls {
+        position: absolute;
+        z-index: 20;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        color: #fff;
+        pointer-events: none;
+        transition:
+            opacity var(--pw-medium),
+            visibility var(--pw-medium);
     }
-    .pw-pl-top.is-compact {
-        padding-top: calc(0.375rem + env(safe-area-inset-top));
+    .off {
+        visibility: hidden;
+        opacity: 0;
     }
-    @media (min-width: 640px) {
-        .pw-pl-top:not(.is-compact) {
-            padding-top: calc(1.25rem + env(safe-area-inset-top));
-        }
+    header,
+    .seek,
+    .bar {
+        pointer-events: auto;
     }
-
-    .pw-skip-intro {
-        display: inline-flex;
+    header {
+        display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 13px 24px 13px 19px;
+        gap: 14px;
+        padding: calc(18px + env(safe-area-inset-top)) 32px 64px 20px;
+        background: linear-gradient(rgb(0 0 0 / 0.78), transparent);
+    }
+    header img {
+        width: 40px;
+        aspect-ratio: 2 / 3;
+        border-radius: 5px;
+        object-fit: cover;
+    }
+    .what {
+        flex: 1;
+        min-width: 0;
+    }
+    h1 {
+        margin: 0;
+        overflow: hidden;
+        font-size: 17px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .what p {
+        margin: 2px 0 0;
+        overflow: hidden;
+        color: rgb(255 255 255 / 0.66);
+        font-size: 13px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .people {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        height: 30px;
+        padding: 0 11px;
+        border-radius: 99px;
+        background: rgb(16 18 20 / 0.6);
+        font-size: 14px;
+        font-weight: 600;
+    }
+    .people i,
+    .live i {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--pw-ok);
+        animation: pw-pulse 2s ease-in-out infinite;
+    }
+    .live i {
+        background: var(--pw-live);
+    }
+    footer {
+        padding: 72px 32px calc(16px + env(safe-area-inset-bottom));
+        background: linear-gradient(transparent, rgb(0 0 0 / 0.82));
+    }
+    .seek {
+        position: relative;
+        display: flex;
+        align-items: center;
+        height: 24px;
+        outline: 0;
+        cursor: pointer;
+    }
+    .track {
+        position: relative;
+        width: 100%;
+        height: 4px;
+        border-radius: 99px;
+        background: rgb(255 255 255 / 0.22);
+        transition: height var(--pw-fast);
+    }
+    .seek:is(:hover, :focus-visible) .track {
+        height: 7px;
+    }
+    .track i {
+        position: absolute;
+        inset: 0 auto 0 0;
+        border-radius: 99px;
+    }
+    .buffered {
+        background: rgb(255 255 255 / 0.28);
+    }
+    .played {
+        background: var(--pw-accent);
+    }
+    .played::after {
+        position: absolute;
+        top: 50%;
+        right: 0;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+        content: '';
+        scale: 0;
+        translate: 50% -50%;
+        transition: scale var(--pw-fast);
+    }
+    :is(.seek, .level):is(:hover, :focus-visible) .played::after,
+    .compact .played::after {
+        scale: 1;
+    }
+    .peek {
+        position: absolute;
+        bottom: 18px;
+        padding: 4px 10px;
         border-radius: 7px;
-        background: linear-gradient(180deg, #ffffff 0%, #f4f4f6 100%);
-        color: #08090b;
-        border: none;
+        background: var(--pw-bg);
+        font-size: 13px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        translate: -50% 0;
+    }
+    .bar {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        margin: 4px -10px 0;
+    }
+    .ctl {
+        position: relative;
+        display: grid;
+        flex: none;
+        min-width: 46px;
+        height: 46px;
+        padding: 0;
+        place-items: center;
+        border: 0;
+        border-radius: 10px;
+        background: none;
+        color: rgb(255 255 255 / 0.88);
         cursor: pointer;
         transition:
-            filter 0.15s ease,
-            transform 0.1s ease;
-        box-shadow:
-            0 10px 28px -12px rgba(0, 0, 0, 0.7),
-            0 2px 6px -2px rgba(0, 0, 0, 0.35),
-            inset 0 1px 0 rgba(255, 255, 255, 0.8),
-            inset 0 -1px 0 rgba(0, 0, 0, 0.06);
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, system-ui, sans-serif;
-        justify-content: center;
+            background var(--pw-fast),
+            scale var(--pw-fast) var(--pw-ease);
     }
-    .pw-skip-intro:hover {
-        filter: brightness(0.97);
+    .ctl:hover {
+        background: rgb(255 255 255 / 0.12);
+        color: #fff;
     }
-    .pw-skip-intro:active {
-        transform: translateY(1px);
+    .ctl:active {
+        scale: 0.94;
     }
-    .pw-skip-intro-text {
+    :is(.ctl, .middle, .seek, .level):focus-visible {
+        outline: 2px solid var(--pw-accent);
+        outline-offset: -2px;
+    }
+    .lit,
+    .ctl[aria-expanded='true'] {
+        color: var(--pw-accent);
+    }
+    .ctl[aria-expanded='true'] {
+        background: color-mix(in oklab, var(--pw-accent) 20%, transparent);
+    }
+    .ctl i {
+        position: absolute;
+        top: 8px;
+        right: 8px;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--pw-ok);
+    }
+    .volume {
+        display: flex;
+        align-items: center;
+    }
+    .level {
+        display: flex;
+        align-items: center;
+        width: 0;
+        height: 46px;
+        overflow: hidden;
+        outline: 0;
+        opacity: 0;
+        cursor: pointer;
+        transition:
+            width var(--pw-medium) var(--pw-ease),
+            opacity var(--pw-medium),
+            padding var(--pw-medium);
+    }
+    .open .level {
+        width: 108px;
+        padding: 0 10px 0 6px;
+        opacity: 1;
+    }
+    .time {
+        padding: 0 10px;
+        font-size: 14.5px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+    .time small {
+        margin-left: 8px;
+        color: rgb(255 255 255 / 0.62);
+        font-size: inherit;
+        font-weight: 500;
+    }
+    .live {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    .tools {
+        display: flex;
+        flex: 1;
+        justify-content: flex-end;
+        gap: 4px;
+    }
+    .ctl span,
+    .slim,
+    .middle {
+        display: none;
+    }
+
+    /* Phone layout: play in the middle, tools with names under the timeline */
+    .compact header {
+        gap: 10px;
+        padding: calc(8px + env(safe-area-inset-top)) 12px 32px 6px;
+    }
+    .compact header img {
+        width: 26px;
+        border-radius: 4px;
+    }
+    .compact h1 {
+        font-size: 14.5px;
+    }
+    .compact .what p {
+        font-size: 12px;
+    }
+    .compact footer {
+        padding: 28px 16px calc(6px + env(safe-area-inset-bottom));
+    }
+    .compact .wide {
+        display: none;
+    }
+    .compact .bar {
+        flex-wrap: wrap;
+        margin: 0;
+    }
+    .compact .time {
+        flex: 1 0 100%;
+        padding: 0;
+        font-size: 13px;
+    }
+    .compact .time:not(.live) {
+        display: flex;
+        justify-content: space-between;
+    }
+    .compact .tools {
+        justify-content: space-between;
+        gap: 0;
+    }
+    .compact .tools .ctl {
+        flex: 1 1 0;
+        gap: 3px;
+        min-width: 0;
+        height: 54px;
+        align-content: center;
+    }
+    .compact .ctl span {
+        display: block;
+        max-width: 100%;
+        overflow: hidden;
+        font-size: 12px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .compact .middle {
+        position: absolute;
+        z-index: 22;
+        top: 45%;
+        left: 50%;
+        display: grid;
+        width: 76px;
+        height: 76px;
+        place-items: center;
+        border: 0;
+        border-radius: 50%;
+        background: rgb(16 18 20 / 0.5);
+        color: #fff;
+        cursor: pointer;
+        translate: -50% -50%;
+    }
+
+    /* Short messages over the picture */
+    .note {
+        position: absolute;
+        z-index: 30;
+        top: calc(24px + env(safe-area-inset-top));
+        left: 50%;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        max-width: calc(100% - 32px);
+        margin: 0;
+        padding: 8px 15px;
+        border-radius: 99px;
+        background: rgb(16 18 20 / 0.82);
+        color: #fff;
         font-size: 14px;
-        font-weight: 700;
-        letter-spacing: 0.09em;
-        line-height: 1;
+        pointer-events: none;
+        translate: -50% 0;
+        animation: pw-fade-up var(--pw-medium) var(--pw-ease);
     }
-    .pw-skip-intro-icon {
+    .note b {
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+    .skipped {
+        position: absolute;
+        z-index: 10;
+        top: 50%;
+        margin: 0;
+        padding: 10px 20px;
+        border-radius: 99px;
+        background: rgb(16 18 20 / 0.7);
+        color: #fff;
+        font-size: 18px;
+        font-weight: 600;
+        pointer-events: none;
+        translate: 0 -50%;
+    }
+    .at-left {
+        left: 12%;
+    }
+    .at-right {
+        right: 12%;
+    }
+    .flash {
+        position: absolute;
+        z-index: 10;
+        top: 50%;
+        left: 50%;
+        display: grid;
+        width: 84px;
+        height: 84px;
+        margin: -42px 0 0 -42px;
+        place-items: center;
+        border-radius: 50%;
+        background: rgb(16 18 20 / 0.55);
+        color: #fff;
+        pointer-events: none;
+        animation: flash 0.4s ease-out forwards;
+    }
+    @keyframes flash {
+        to {
+            opacity: 0;
+            scale: 1.5;
+        }
+    }
+    .spin {
+        width: 44px;
+        height: 44px;
+        border: 3px solid rgb(255 255 255 / 0.25);
+        border-top-color: #fff;
+        border-radius: 50%;
+        animation: turn 0.8s linear infinite;
+    }
+    .note .spin {
         width: 15px;
         height: 15px;
-        flex-shrink: 0;
+        border-width: 2px;
     }
-    @media (min-width: 640px) {
-        .pw-skip-intro {
-            padding: 14px 28px 14px 22px;
-            gap: 13px;
-            border-radius: 8px;
+    .pw-pl-root > .spin {
+        position: absolute;
+        z-index: 10;
+        top: 50%;
+        left: 50%;
+        margin: -22px 0 0 -22px;
+        pointer-events: none;
+    }
+    @keyframes turn {
+        to {
+            rotate: 360deg;
         }
-        .pw-skip-intro-text {
-            font-size: 15px;
-        }
-        .pw-skip-intro-icon {
-            width: 16px;
-            height: 16px;
-        }
+    }
+    .still {
+        position: absolute;
+        z-index: 55;
+        inset: 0;
+        display: grid;
+        align-content: center;
+        justify-items: center;
+        gap: 8px;
+        padding: 24px;
+        background: rgb(8 9 10 / 0.88);
+        color: var(--pw-fg);
+        text-align: center;
+    }
+    .still h2 {
+        margin: 0;
+        font-size: 30px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+    }
+    .still p {
+        margin: 0;
+        color: var(--pw-fg-dim);
+        font-size: 15px;
+    }
+    .still div {
+        display: flex;
+        gap: 8px;
+        margin-top: 16px;
     }
 
     video::-webkit-media-controls,
@@ -3544,190 +3502,8 @@
         transform: translateY(calc(-62px + var(--sub-y, 0px)));
     }
 
-    @keyframes slide-up {
-        from {
-            opacity: 0;
-            transform: translateY(80px) scale(0.92);
-        }
-        to {
-            opacity: 1;
-            transform: translateY(0) scale(1);
-        }
-    }
-    @keyframes dropdown-in {
-        from {
-            opacity: 0;
-            transform: translateY(8px) scale(0.96);
-        }
-        to {
-            opacity: 1;
-            transform: translateY(0) scale(1);
-        }
-    }
-    .animate-dropdown-in {
-        animation: slide-up 0.35s cubic-bezier(0.16, 1, 0.3, 1);
-    }
-    @media (min-width: 640px) {
-        .animate-dropdown-in {
-            animation: dropdown-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-        }
-    }
-
-    @keyframes bar1 {
-        0%,
-        100% {
-            height: 4px;
-        }
-        50% {
-            height: 16px;
-        }
-    }
-    @keyframes bar2 {
-        0%,
-        100% {
-            height: 12px;
-        }
-        50% {
-            height: 4px;
-        }
-    }
-    @keyframes bar3 {
-        0%,
-        100% {
-            height: 8px;
-        }
-        50% {
-            height: 14px;
-        }
-    }
-    .animate-bar1 {
-        animation: bar1 0.8s ease infinite;
-    }
-    .animate-bar2 {
-        animation: bar2 0.8s ease infinite 0.2s;
-    }
-    .animate-bar3 {
-        animation: bar3 0.8s ease infinite 0.4s;
-    }
-
-    @keyframes ping-once {
-        0% {
-            transform: scale(1);
-            opacity: 1;
-        }
-        100% {
-            transform: scale(1.5);
-            opacity: 0;
-        }
-    }
-    .animate-ping-once {
-        animation: ping-once 0.4s ease-out forwards;
-    }
-    :global(button) {
-        transition:
-            transform 0.14s ease,
-            background-color 0.14s ease,
-            color 0.14s ease,
-            box-shadow 0.14s ease;
-    }
-    :global(.pw-pl-root button:hover svg) {
-        transform: scale(1.08);
-    }
-    :global(.pw-pl-root button:active svg) {
-        transform: scale(0.92);
-    }
-    :global(.pw-pl-root button svg) {
-        transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1.2);
-    }
-    :global(.pw-pl-root button:hover) {
-        filter: brightness(1.05);
-    }
-    :global(.pw-pl-root:focus),
-    :global(.pw-pl-root:focus-visible) {
+    .pw-pl-root:is(:focus, :focus-visible),
+    [data-area]:is(:focus, :focus-visible) {
         outline: none;
-    }
-    :global(.pw-pl-root [aria-label='toggle playback']:focus),
-    :global(.pw-pl-root [aria-label='toggle playback']:focus-visible) {
-        outline: none;
-    }
-    :global(
-        .pw-pl-root :is(button, a, input, [role='slider'], [tabindex]):not([aria-label='toggle playback']):focus-visible
-    ) {
-        outline: 1px solid rgba(255, 255, 255, 0.16);
-        outline-offset: 2px;
-    }
-    :global(.pw-pl-root .settings-open svg) {
-        transform: rotate(90deg) scale(1.05);
-    }
-    @keyframes pw-active-pulse {
-        0%,
-        100% {
-            box-shadow: 0 0 0 0 rgba(99, 102, 241, 0);
-        }
-        50% {
-            box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.18);
-        }
-    }
-    :global(.pw-pl-root .pw-pl-active) {
-        animation: pw-active-pulse 2.4s ease-in-out infinite;
-    }
-
-    @keyframes fade-in {
-        from {
-            opacity: 0;
-            transform: translateY(8px);
-        }
-        to {
-            opacity: 1;
-            transform: translateY(0);
-        }
-    }
-    .animate-fade-in {
-        animation: fade-in 0.3s ease-out;
-    }
-    :global(.layout-mobile) .mob-flex {
-        display: flex !important;
-    }
-    :global(.layout-mobile) .mob-block {
-        display: block !important;
-    }
-    :global(.layout-mobile) .desk-flex {
-        display: none !important;
-    }
-    :global(.layout-mobile) .desk-block {
-        display: none !important;
-    }
-    :global(.layout-desktop) .desk-flex {
-        display: flex !important;
-    }
-    :global(.layout-desktop) .desk-block {
-        display: block !important;
-    }
-    :global(.layout-desktop) .mob-flex {
-        display: none !important;
-    }
-    :global(.layout-desktop) .mob-block {
-        display: none !important;
-    }
-
-    .pw-src-wrap {
-        position: relative;
-    }
-    .pw-live-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 999px;
-        background: oklch(0.7 0.19 25);
-        animation: pw-live-pulse 1.8s ease-in-out infinite;
-        flex-shrink: 0;
-    }
-    @keyframes pw-live-pulse {
-        0%,
-        100% {
-            opacity: 0.4;
-        }
-        50% {
-            opacity: 1;
-        }
     }
 </style>

@@ -3,43 +3,126 @@
     import { goto } from '$app/navigation';
     import { page } from '$app/state';
     import { api, type BookDetail, type BookMark } from '#lib/api.ts';
-    import { t, plural } from '#lib/i18n.svelte.ts';
+    import { explain, OPEN_TIMED_OUT } from '#lib/errors.ts';
+    import { bookHref, readerHref } from '#lib/books.ts';
+    import Icon from '#lib/components/Icon.svelte';
+    import BookContents, { fileOf, type TocItem } from '#lib/components/reader/BookContents.svelte';
+    import HighlightDots from '#lib/components/reader/HighlightDots.svelte';
+    import MarkEditor from '#lib/components/reader/MarkEditor.svelte';
+    import ReaderFrame from '#lib/components/reader/ReaderFrame.svelte';
+    import FloatPanel from '#lib/components/FloatPanel.svelte';
+    import Segments from '#lib/components/reader/Segments.svelte';
+    import Stepper from '#lib/components/reader/Stepper.svelte';
+    import { fullscreen } from '#lib/fullscreen.svelte.ts';
+    import { plural, t } from '#lib/i18n.svelte.ts';
+    import { tellError } from '#lib/notices.svelte.ts';
+    import {
+        DEFAULT_HIGHLIGHT,
+        HIGHLIGHTS,
+        loadSettings,
+        READER_THEMES,
+        saveSettings,
+        tapZone,
+        THEME_OPTIONS,
+        type ReaderTheme
+    } from '#lib/reader.ts';
+
+    type Family = 'default' | 'serif' | 'sans';
+    type Margin = 'narrow' | 'normal' | 'wide';
+    type Flow = 'paginated' | 'scrolled';
+    type Settings = {
+        fontSize: number;
+        theme: ReaderTheme;
+        flow: Flow;
+        family: Family;
+        lineHeight: number;
+        margin: Margin;
+        prog: 'pages' | 'time';
+        /** Average seconds spent on a page. */
+        spp: number;
+    };
+
+    const DEFAULTS: Settings = {
+        fontSize: 110,
+        theme: 'dark',
+        flow: 'paginated',
+        family: 'default',
+        lineHeight: 1.55,
+        margin: 'normal',
+        prog: 'pages',
+        spp: 45
+    };
+    const SETTINGS_KEY = 'pw-book-prefs';
+    const LOCATIONS_KEY = 'pw-book-locs';
+    const FONT_SIZE = { min: 70, max: 180, step: 10 };
+    const SNIPPET_MAX = 500;
+    /** Characters between two stored places of a book. */
+    const LOCATION_CHARS = 1000;
+    const OPEN_TIMEOUT_MS = 15000;
+    const SAVE_DELAY_MS = 700;
+    const SYNC_EVERY_MS = 15000;
+    const RESUME_OFFER_MS = 10000;
+    /** Smallest lead of another device that is worth offering. */
+    const RESUME_LEAD = 0.01;
+    /** Page turns outside this range say nothing about reading speed. */
+    const TURN_SECONDS = { min: 2, max: 120 };
+    const TURN_WEIGHT = 0.2;
+
+    const FAMILIES: Record<Exclude<Family, 'default'>, string> = {
+        serif: "Georgia, 'Times New Roman', serif",
+        sans: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+    };
+    const MARGINS: Record<Margin, { width: number; pad: number }> = {
+        narrow: { width: 1080, pad: 10 },
+        normal: { width: 900, pad: 18 },
+        wide: { width: 700, pad: 34 }
+    };
+    const FAMILY_OPTIONS: { value: Family; label: string }[] = [
+        { value: 'default', label: 'reader.font.book' },
+        { value: 'serif', label: 'reader.font.serif' },
+        { value: 'sans', label: 'reader.font.sans' }
+    ];
+    const SPACING_OPTIONS = [
+        { value: 1.4, label: 'reader.spacing.tight' },
+        { value: 1.55, label: 'reader.spacing.normal' },
+        { value: 1.8, label: 'reader.spacing.loose' }
+    ];
+    const MARGIN_OPTIONS: { value: Margin; label: string }[] = [
+        { value: 'narrow', label: 'reader.margin.narrow' },
+        { value: 'normal', label: 'reader.margin.normal' },
+        { value: 'wide', label: 'reader.margin.wide' }
+    ];
+    const FLOW_OPTIONS: { value: Flow; label: string }[] = [
+        { value: 'paginated', label: 'reader.flow.pages' },
+        { value: 'scrolled', label: 'reader.flow.scroll' }
+    ];
+    const LEFT_OPTIONS: { value: Settings['prog']; label: string }[] = [
+        { value: 'pages', label: 'reader.left.as_pages' },
+        { value: 'time', label: 'reader.left.as_time' }
+    ];
 
     const olKey = $derived(page.params.ol_key ?? '');
-    const PREFS_KEY = 'pw-book-prefs';
 
     let host: HTMLDivElement | undefined = $state();
     let detail = $state<BookDetail | null>(null);
     let loading = $state(true);
     let loadPct = $state(0);
     let err = $state('');
-    let ui = $state(true);
-    let rsOpen = $state(false);
-    let tocOpen = $state(false);
-    let isFs = $state(false);
-    let fsOk = $state(false);
+    let bars = $state(true);
+    let panel = $state<'settings' | 'contents' | 'mark' | null>(null);
+    let settings = $state<Settings>({ ...DEFAULTS });
     let mode = $state<'epub' | 'pdf' | 'other'>('epub');
     let chapter = $state('');
     let curHref = $state('');
-    let tocList = $state<{ href: string; label: string; depth: number }[]>([]);
-    let tocTab = $state<'chapters' | 'marks'>('chapters');
+    let tocList = $state<TocItem[]>([]);
     let marks = $state<BookMark[]>([]);
     let pendingSel = $state<{ cfi: string; text: string } | null>(null);
     let editMark = $state<BookMark | null>(null);
-    let noteDraft = $state('');
     let resume = $state<{ cfi: string; pct: number } | null>(null);
     let EpubCFI = $state<any>(null);
     let pageInCh = $state(0);
     let pagesInCh = $state(0);
     let percent = $state(0);
-    let fontSize = $state(110);
-    let theme = $state<'dark' | 'light' | 'sepia'>('dark');
-    let family = $state<'default' | 'serif' | 'sans'>('default');
-    let lineHeight = $state(1.55);
-    let margin = $state<'narrow' | 'normal' | 'wide'>('normal');
-    let flow = $state<'paginated' | 'scrolled'>('paginated');
-    let progMode = $state<'pages' | 'time'>('pages');
-    let spp = $state(45);
 
     let book: any = null;
     let rendition: any = null;
@@ -53,86 +136,9 @@
     let lastSync = 0;
     let resumeTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const PALETTE = {
-        dark: { bg: '#000', fg: '#d6d6d8' },
-        light: { bg: '#fafafa', fg: '#202024' },
-        sepia: { bg: '#f4ecd8', fg: '#4a3b2a' }
-    };
-    const FAMILIES: Record<string, string> = {
-        serif: "Georgia, 'Times New Roman', serif",
-        sans: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
-    };
-    const MARGINS = {
-        narrow: { width: 1080, pad: 10 },
-        normal: { width: 900, pad: 18 },
-        wide: { width: 700, pad: 34 }
-    };
-    const COLORS: Record<string, string> = {
-        yellow: '#ffd600',
-        green: '#3ddc84',
-        blue: '#58a6ff',
-        pink: '#ff6fae'
-    };
-
-    const FONT_OPTS = [
-        { v: 'default', k: 'books.reader.f_book' },
-        { v: 'serif', k: 'books.reader.f_serif' },
-        { v: 'sans', k: 'books.reader.f_sans' }
-    ];
-    const THEME_OPTS = [
-        { v: 'dark', k: 'books.reader.t_dark' },
-        { v: 'light', k: 'books.reader.t_light' },
-        { v: 'sepia', k: 'books.reader.t_sepia' }
-    ];
-    const LH_OPTS = [
-        { v: '1.4', k: 'books.reader.lh_tight' },
-        { v: '1.55', k: 'books.reader.lh_normal' },
-        { v: '1.8', k: 'books.reader.lh_loose' }
-    ];
-    const MARGIN_OPTS = [
-        { v: 'narrow', k: 'books.reader.m_narrow' },
-        { v: 'normal', k: 'books.reader.m_normal' },
-        { v: 'wide', k: 'books.reader.m_wide' }
-    ];
-    const FLOW_OPTS = [
-        { v: 'paginated', k: 'books.reader.flow_pages' },
-        { v: 'scrolled', k: 'books.reader.flow_scroll' }
-    ];
-    const PROG_OPTS = [
-        { v: 'pages', k: 'books.reader.p_pages' },
-        { v: 'time', k: 'books.reader.p_time' }
-    ];
-
-    function readPrefs() {
-        try {
-            const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}');
-            if (typeof p.fontSize === 'number') fontSize = p.fontSize;
-            if (p.theme in PALETTE) theme = p.theme;
-            if (p.flow === 'scrolled' || p.flow === 'paginated') flow = p.flow;
-            if (p.family === 'default' || p.family === 'serif' || p.family === 'sans') family = p.family;
-            if (typeof p.lineHeight === 'number') lineHeight = p.lineHeight;
-            if (p.margin in MARGINS) margin = p.margin;
-            if (p.prog === 'pages' || p.prog === 'time') progMode = p.prog;
-            if (typeof p.spp === 'number' && p.spp > 0) spp = p.spp;
-        } catch {}
-    }
-
-    function savePrefs() {
-        try {
-            localStorage.setItem(
-                PREFS_KEY,
-                JSON.stringify({
-                    fontSize,
-                    theme,
-                    flow,
-                    family,
-                    lineHeight,
-                    margin,
-                    prog: progMode,
-                    spp: Math.round(spp)
-                })
-            );
-        } catch {}
+    function change(next: Partial<Settings>) {
+        settings = { ...settings, ...next };
+        saveSettings(SETTINGS_KEY, settings);
     }
 
     async function readBody(res: Response): Promise<ArrayBuffer> {
@@ -157,15 +163,16 @@
         return out.buffer;
     }
 
-    function themeRules(name: keyof typeof PALETTE) {
+    function themeRules(name: ReaderTheme) {
+        const { page, ink } = READER_THEMES[name];
         const rules: Record<string, Record<string, string>> = {
-            body: { background: PALETTE[name].bg, color: PALETTE[name].fg },
+            body: { background: page, color: ink },
             a: { color: 'inherit' },
-            'p, li, blockquote': { 'line-height': `${lineHeight} !important` }
+            'p, li, blockquote': { 'line-height': `${settings.lineHeight} !important` }
         };
-        if (family !== 'default') {
+        if (settings.family !== 'default') {
             rules['body, p, div, span, li, blockquote, h1, h2, h3, h4, h5, h6'] = {
-                'font-family': `${FAMILIES[family]} !important`
+                'font-family': `${FAMILIES[settings.family]} !important`
             };
         }
         return rules;
@@ -173,35 +180,38 @@
 
     function applyThemes() {
         if (!rendition) return;
-        for (const name of Object.keys(PALETTE)) {
-            rendition.themes.register(name, themeRules(name as keyof typeof PALETTE));
+        for (const name of Object.keys(READER_THEMES) as ReaderTheme[]) {
+            rendition.themes.register(name, themeRules(name));
         }
-        rendition.themes.select(theme);
+        rendition.themes.select(settings.theme);
+        rendition.themes.fontSize(`${settings.fontSize}%`);
     }
 
     function tocLabel(href: string): string {
-        const clean = href.split('#')[0];
+        const clean = fileOf(href);
         if (toc[clean]) return toc[clean];
         const hit = Object.keys(toc).find((k) => k.endsWith(clean) || clean.endsWith(k));
         return hit ? toc[hit] : '';
     }
 
-    function paintMarks() {
-        if (!rendition) return;
-        for (const m of marks) {
-            if (m.kind !== 'highlight') continue;
-            rendition.annotations.highlight(m.cfi, { id: m.id }, () => onHlTap(m.id), 'pw-hl', {
-                fill: COLORS[m.color ?? 'yellow']
-            });
+    function drawHighlight(mark: BookMark) {
+        rendition?.annotations.highlight(mark.cfi, { id: mark.id }, () => openMark(mark.id), 'pw-hl', {
+            fill: HIGHLIGHTS[mark.color ?? DEFAULT_HIGHLIGHT]
+        });
+    }
+
+    function eraseHighlight(mark: BookMark) {
+        try {
+            rendition?.annotations.remove(mark.cfi, 'highlight');
+        } catch (e) {
+            console.warn('[reader] highlight not drawn', e);
         }
     }
 
-    function onHlTap(id: string) {
+    function openMark(id: string) {
         hlTapped = true;
-        const m = marks.find((x) => x.id === id);
-        if (!m) return;
-        editMark = m;
-        noteDraft = m.note ?? '';
+        editMark = marks.find((mark) => mark.id === id) ?? null;
+        if (editMark) panel = 'mark';
     }
 
     function clearSel() {
@@ -213,99 +223,87 @@
 
     async function addHighlight(color: string) {
         if (!pendingSel) return;
-        const sel = pendingSel;
+        const { cfi, text } = pendingSel;
         clearSel();
-        const dup = marks.find((m) => m.kind === 'highlight' && m.cfi === sel.cfi);
+        const existing = marks.find((mark) => mark.kind === 'highlight' && mark.cfi === cfi);
+        if (existing) return recolour(existing, color);
         try {
-            if (dup) {
-                await recolor(dup, color);
-                return;
-            }
             const mark = await api.bookMarkCreate(olKey, {
                 kind: 'highlight',
-                cfi: sel.cfi,
+                cfi,
                 color,
-                snippet: sel.text,
+                snippet: text,
                 chapter: chapter || undefined
             });
             marks = [...marks, mark];
-            rendition?.annotations.highlight(mark.cfi, { id: mark.id }, () => onHlTap(mark.id), 'pw-hl', {
-                fill: COLORS[color]
-            });
+            drawHighlight(mark);
         } catch (e) {
-            console.error('[reader] highlight failed', e);
+            tellError(e, t('common.save_failed'));
         }
     }
 
-    async function recolor(m: BookMark, color: string) {
-        await api.bookMarkUpdate(m.id, { color });
-        m.color = color;
-        marks = [...marks];
+    /** Stores a change of a mark. */
+    async function updateMark(mark: BookMark, next: { color?: string; note?: string }): Promise<BookMark | null> {
         try {
-            rendition?.annotations.remove(m.cfi, 'highlight');
-        } catch {}
-        rendition?.annotations.highlight(m.cfi, { id: m.id }, () => onHlTap(m.id), 'pw-hl', {
-            fill: COLORS[color]
-        });
-    }
-
-    async function saveNote() {
-        if (!editMark) return;
-        try {
-            await api.bookMarkUpdate(editMark.id, { note: noteDraft });
-            editMark.note = noteDraft;
-            marks = [...marks];
-            editMark = null;
+            await api.bookMarkUpdate(mark.id, next);
+            const updated = { ...mark, ...next };
+            marks = marks.map((other) => (other.id === mark.id ? updated : other));
+            return updated;
         } catch (e) {
-            console.error('[reader] note save failed', e);
+            tellError(e, t('common.save_failed'));
+            return null;
         }
     }
 
-    async function deleteMark(m: BookMark) {
+    async function recolour(mark: BookMark, color: string) {
+        const updated = await updateMark(mark, { color });
+        if (!updated) return;
+        if (editMark?.id === mark.id) editMark = updated;
+        eraseHighlight(mark);
+        drawHighlight(updated);
+    }
+
+    async function saveNote(mark: BookMark, note: string) {
+        if (await updateMark(mark, { note })) panel = null;
+    }
+
+    async function deleteMark(mark: BookMark) {
         try {
-            await api.bookMarkDelete(m.id);
-            marks = marks.filter((x) => x.id !== m.id);
-            if (m.kind === 'highlight') {
-                try {
-                    rendition?.annotations.remove(m.cfi, 'highlight');
-                } catch {}
-            }
-            if (editMark?.id === m.id) editMark = null;
+            await api.bookMarkDelete(mark.id);
+            marks = marks.filter((other) => other.id !== mark.id);
+            if (mark.kind === 'highlight') eraseHighlight(mark);
+            if (panel === 'mark') panel = null;
         } catch (e) {
-            console.error('[reader] mark delete failed', e);
+            tellError(e, t('common.save_failed'));
         }
     }
 
     async function toggleBookmark() {
         if (!lastCfi) return;
-        const existing = marks.find((m) => m.kind === 'bookmark' && m.cfi === lastCfi);
-        if (existing) {
-            deleteMark(existing);
-            return;
-        }
+        if (bookmarkHere) return deleteMark(bookmarkHere);
         try {
             const mark = await api.bookMarkCreate(olKey, {
                 kind: 'bookmark',
                 cfi: lastCfi,
-                snippet: `${chapter ? chapter + ' · ' : ''}${Math.round(percent * 100)}%`,
+                snippet: [chapter, `${Math.round(percent * 100)}%`].filter(Boolean).join(' · '),
                 chapter: chapter || undefined
             });
             marks = [...marks, mark];
         } catch (e) {
-            console.error('[reader] bookmark failed', e);
+            tellError(e, t('common.save_failed'));
         }
     }
 
     async function loadLocations() {
         // keyed by file version so an edited book gets fresh page positions
-        const prefix = `pw-book-locs-${olKey}`;
+        const prefix = `${LOCATIONS_KEY}-${olKey}`;
         const key = detail?.file_version ? `${prefix}-${detail.file_version}` : prefix;
         try {
             const cached = localStorage.getItem(key);
             if (cached) {
                 book.locations.load(cached);
             } else {
-                await book.locations.generate(1000);
+                await book.locations.generate(LOCATION_CHARS);
                 try {
                     for (const k of Object.keys(localStorage)) {
                         if ((k === prefix || k.startsWith(`${prefix}-`)) && k !== key) localStorage.removeItem(k);
@@ -324,13 +322,12 @@
         rendition = book.renderTo(host, {
             width: '100%',
             height: '100%',
-            ...(flow === 'scrolled'
+            ...(settings.flow === 'scrolled'
                 ? { flow: 'scrolled-doc' }
                 : { spread: 'auto', manager: 'default', flow: 'paginated' })
         });
 
         applyThemes();
-        rendition.themes.fontSize(`${fontSize}%`);
 
         rendition.on('relocated', (loc: any) => {
             const cfi = loc?.start?.cfi ?? null;
@@ -340,15 +337,14 @@
             pagesInCh = loc?.start?.displayed?.total ?? 0;
             if (loc?.atEnd && hadFirstRelocate && book.locations?.length()) percent = 1;
             hadFirstRelocate = true;
-            curHref = (loc?.start?.href ?? '').split('#')[0];
+            curHref = fileOf(loc?.start?.href ?? '');
             chapter = tocLabel(loc?.start?.href ?? '');
 
             const now = Date.now();
             if (lastTurn) {
                 const dt = (now - lastTurn) / 1000;
-                if (dt > 2 && dt < 120) {
-                    spp = spp * 0.8 + dt * 0.2;
-                    savePrefs();
+                if (dt > TURN_SECONDS.min && dt < TURN_SECONDS.max) {
+                    change({ spp: Math.round(settings.spp * (1 - TURN_WEIGHT) + dt * TURN_WEIGHT) });
                 }
             }
             lastTurn = now;
@@ -357,12 +353,12 @@
             queueSave(cfi, percent);
         });
 
-        rendition.on('keyup', (e: KeyboardEvent) => onKey(e));
+        rendition.on('keyup', onKey);
 
         rendition.on('selected', (cfiRange: string, contents: any) => {
             const text = contents?.window?.getSelection?.()?.toString() ?? '';
             if (!text.trim()) return;
-            pendingSel = { cfi: cfiRange, text: text.trim().slice(0, 500) };
+            pendingSel = { cfi: cfiRange, text: text.trim().slice(0, SNIPPET_MAX) };
             selContents = contents;
         });
 
@@ -381,20 +377,12 @@
                     hlTapped = false;
                     return;
                 }
-                if (rsOpen || tocOpen || editMark) return;
-                if (flow === 'scrolled') {
-                    ui = !ui;
-                    return;
-                }
-                const w = window.innerWidth;
-                if (x < w / 3) prev();
-                else if (x > (w * 2) / 3) next();
-                else ui = !ui;
+                onTap(x);
             }, 0);
         });
 
         await rendition.display(target);
-        paintMarks();
+        marks.filter((mark) => mark.kind === 'highlight').forEach(drawHighlight);
     }
 
     async function remount() {
@@ -407,7 +395,8 @@
     }
 
     onMount(async () => {
-        readPrefs();
+        settings = { ...DEFAULTS, ...loadSettings<Settings>(SETTINGS_KEY) };
+        if (!(settings.theme in READER_THEMES)) settings.theme = DEFAULTS.theme;
 
         api.me().catch(() => goto('/login', { replace: true }));
         const restart = page.url.searchParams.get('restart') === '1';
@@ -423,14 +412,14 @@
         } catch (e) {
             console.error('[reader] detail failed', e);
             fileCtl.abort();
-            err = 'could not load book';
+            err = t('common.load_failed');
             loading = false;
             return;
         }
 
         if (!detail.in_library || detail.book.status !== 'ready') {
             fileCtl.abort();
-            err = 'no file yet, fetch one first';
+            err = t('reader.error.no_file');
             loading = false;
             return;
         }
@@ -448,12 +437,12 @@
         let bail: ReturnType<typeof setTimeout> | undefined;
         try {
             const deadline = new Promise<never>((_, reject) => {
-                bail = setTimeout(() => reject(new Error(t('books.reader.timed_out'))), 15000);
+                bail = setTimeout(() => reject(new Error(OPEN_TIMED_OUT)), OPEN_TIMEOUT_MS);
             });
 
             const res = await Promise.race([fileP, deadline]);
             if (!res || !res.ok) {
-                err = res ? `file fetch failed (${res.status})` : 'file fetch failed';
+                err = t('reader.error.file');
                 return;
             }
             const buf = await Promise.race([readBody(res), deadline]);
@@ -470,10 +459,10 @@
 
             book.loaded.navigation
                 .then((nav: any) => {
-                    const list: { href: string; label: string; depth: number }[] = [];
+                    const list: TocItem[] = [];
                     const walk = (items: any[], depth: number) => {
                         for (const it of items) {
-                            const href = (it.href ?? '').split('#')[0];
+                            const href = fileOf(it.href ?? '');
                             const label = (it.label ?? '').trim();
                             if (href && label) list.push({ href: it.href, label, depth });
                             if (href && !toc[href]) toc[href] = label;
@@ -487,65 +476,50 @@
                 .catch(() => {});
 
             if (!host) {
-                err = 'mount failed';
+                err = t('reader.error.file');
                 return;
             }
             loading = false;
             await tick();
             const initialCfi = restart ? undefined : (jumpCfi ?? detail.progress?.cfi ?? undefined);
             await Promise.race([mountRendition(initialCfi), deadline]);
-            if (restart || jumpCfi) goto(`/read-book/${olKey}`, { shallow: true, replace: true, state: {} });
+            if (restart || jumpCfi) goto(readerHref(olKey), { shallow: true, replace: true, state: {} });
             loadLocations();
         } catch (e) {
             console.error('[reader] epub failed', e);
             fileCtl.abort();
-            err = (e as Error)?.message || 'reader failed to start';
+            err = explain(e, t('reader.error.file'));
         } finally {
             clearTimeout(bail);
             loading = false;
         }
     });
 
+    function closePanel() {
+        panel = null;
+        editMark = null;
+    }
+
     function onKey(e: KeyboardEvent) {
         if (e.key === 'Escape') {
-            if (rsOpen || tocOpen || editMark || pendingSel) {
-                rsOpen = false;
-                tocOpen = false;
-                editMark = null;
-                clearSel();
-                return;
-            }
-            if (document.fullscreenElement) return;
-            exit();
+            if (panel) closePanel();
+            else if (pendingSel) clearSel();
+            else if (fullscreen.active) fullscreen.leave();
+            else exit();
             return;
         }
-        if (mode !== 'epub') return;
-        if (e.key === 'ArrowRight' || e.key === ' ') {
+        if (mode !== 'epub' || panel || e.target instanceof HTMLTextAreaElement) return;
+        if (e.key === 'ArrowRight' || (e.key === ' ' && !(e.target instanceof HTMLButtonElement))) {
             e.preventDefault();
             next();
         } else if (e.key === 'ArrowLeft') prev();
     }
 
-    onMount(() => {
-        const handler = (e: KeyboardEvent) => onKey(e);
-        window.addEventListener('keydown', handler);
-        fsOk = !!document.documentElement.requestFullscreen;
-        const onFs = () => (isFs = !!document.fullscreenElement);
-        document.addEventListener('fullscreenchange', onFs);
-        const onVis = () => {
-            if (document.visibilityState !== 'visible') return;
-            const now = Date.now();
-            if (now - lastSync < 15000) return;
-            lastSync = now;
-            checkRemote();
-        };
-        document.addEventListener('visibilitychange', onVis);
-        return () => {
-            window.removeEventListener('keydown', handler);
-            document.removeEventListener('fullscreenchange', onFs);
-            document.removeEventListener('visibilitychange', onVis);
-        };
-    });
+    function onvisibilitychange() {
+        if (document.visibilityState !== 'visible' || Date.now() - lastSync < SYNC_EVERY_MS) return;
+        lastSync = Date.now();
+        void checkRemote();
+    }
 
     async function checkRemote() {
         if (mode !== 'epub' || loading || err || !rendition || !book?.locations?.length()) return;
@@ -553,10 +527,10 @@
             const d = await api.bookDetail(olKey);
             const srv = d.progress;
             if (!srv?.cfi || srv.cfi === lastCfi) return;
-            if (srv.percent - percent <= 0.01) return;
+            if (srv.percent - percent <= RESUME_LEAD) return;
             resume = { cfi: srv.cfi, pct: Math.round(srv.percent * 100) };
             clearTimeout(resumeTimer);
-            resumeTimer = setTimeout(() => (resume = null), 10000);
+            resumeTimer = setTimeout(() => (resume = null), RESUME_OFFER_MS);
         } catch {}
     }
 
@@ -566,36 +540,18 @@
         resume = null;
     }
 
-    function toggleFs() {
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else document.documentElement.requestFullscreen().catch(() => {});
-    }
-
-    $effect(() => {
-        if (!ui) {
-            rsOpen = false;
-            tocOpen = false;
-            editMark = null;
-        }
-    });
-
-    $effect(() => {
-        if (!tocOpen) return;
-        tick().then(() => {
-            document.querySelector('.pw-toc-row.on')?.scrollIntoView({ block: 'center' });
-        });
-    });
-
-    function openChapter(href: string) {
-        tocOpen = false;
-        rendition?.display(href);
+    function openPlace(place: string) {
+        closePanel();
+        rendition?.display(place);
     }
 
     function queueSave(cfi: string | null, pct: number) {
         clearTimeout(saveTimer);
         saveTimer = setTimeout(() => {
-            api.bookProgress({ ol_key: olKey, cfi, percent: pct }).catch(() => {});
-        }, 700);
+            api.bookProgress({ ol_key: olKey, cfi, percent: pct }).catch((e) => {
+                console.error('[reader] progress not saved', e);
+            });
+        }, SAVE_DELAY_MS);
     }
 
     function next() {
@@ -605,76 +561,34 @@
         rendition?.prev();
     }
 
-    function bumpFont(delta: number) {
-        fontSize = Math.min(180, Math.max(70, fontSize + delta));
-        rendition?.themes.fontSize(`${fontSize}%`);
-        savePrefs();
-    }
-
-    function setTheme(v: string) {
-        theme = v as typeof theme;
-        rendition?.themes.select(theme);
-        savePrefs();
-    }
-
-    function setFamily(v: string) {
-        family = v as typeof family;
+    /** Changes settings that only restyle the text. */
+    function restyle(next: Partial<Settings>) {
+        change(next);
         applyThemes();
-        savePrefs();
     }
 
-    function setLineHeight(v: string) {
-        lineHeight = Number(v);
-        applyThemes();
-        savePrefs();
-    }
-
-    async function setMargin(v: string) {
-        margin = v as typeof margin;
-        savePrefs();
+    /** Changes settings that need the text laid out again. */
+    async function relayout(next: Partial<Settings>) {
+        change(next);
         await tick();
         await remount();
     }
 
-    async function setFlow(v: string) {
-        if (v === flow) return;
-        flow = v as typeof flow;
-        savePrefs();
-        await remount();
-    }
-
-    function setProg(v: string) {
-        progMode = v as typeof progMode;
-        savePrefs();
-    }
-
     function exit() {
-        goto(`/book/${olKey}`, { replace: true });
+        void goto(bookHref(olKey), { replace: true });
     }
 
-    function download() {
-        window.location.href = api.bookDownloadUrl(olKey);
-    }
-
-    function zone(e: MouseEvent) {
-        if (mode !== 'epub') return;
-        if (pendingSel) {
-            clearSel();
-            return;
-        }
-        if (flow === 'scrolled') {
-            ui = !ui;
-            return;
-        }
-        const w = window.innerWidth;
-        const x = e.clientX;
-        if (x < w / 3) prev();
-        else if (x > (w * 2) / 3) next();
-        else ui = !ui;
+    function onTap(x: number) {
+        if (mode !== 'epub' || panel) return;
+        if (pendingSel) return clearSel();
+        const zone = tapZone(x);
+        if (settings.flow === 'scrolled' || zone === 'middle') bars = !bars;
+        else if (zone === 'left') prev();
+        else next();
     }
 
     onDestroy(() => {
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        clearTimeout(resumeTimer);
         try {
             rendition?.destroy();
         } catch {}
@@ -683,11 +597,15 @@
         } catch {}
     });
 
-    const title = $derived(detail?.book.title ?? 'reading');
-    const showBars = $derived((ui || mode === 'pdf') && !loading && !err);
+    const title = $derived(detail?.book.title ?? t('reader.loading'));
+    const margins = $derived(MARGINS[settings.margin]);
     const pagesLeft = $derived(Math.max(0, pagesInCh - pageInCh));
-    const minsLeft = $derived(Math.max(1, Math.round((pagesLeft * spp) / 60)));
-    const bmHere = $derived(marks.some((m) => m.kind === 'bookmark' && m.cfi === lastCfi));
+    const minsLeft = $derived(Math.max(1, Math.round((pagesLeft * settings.spp) / 60)));
+    const bookmarkHere = $derived(marks.find((mark) => mark.kind === 'bookmark' && mark.cfi === lastCfi));
+    const left = $derived.by(() => {
+        if (settings.flow !== 'paginated' || pagesInCh <= 1 || pagesLeft === 0) return '';
+        return settings.prog === 'time' ? t('reader.left.time', { n: minsLeft }) : plural('reader.left', pagesLeft);
+    });
     const sortedMarks = $derived.by(() => {
         if (!EpubCFI) return marks;
         const cmp = new EpubCFI();
@@ -701,948 +619,231 @@
     });
 </script>
 
-{#snippet seg(opts: { v: string; k: string }[], cur: string, pick: (v: string) => void)}
-    <div class="pw-rs-seg">
-        {#each opts as o (o.v)}
-            <button class:on={cur === o.v} onclick={() => pick(o.v)}>{t(o.k)}</button>
-        {/each}
-    </div>
-{/snippet}
+<svelte:window onkeydown={onKey} />
+<svelte:document {onvisibilitychange} />
 
-<svelte:head><title>{title} - pleasewatch</title></svelte:head>
-
-<div
-    class="pw-reader"
-    class:lightbg={mode === 'epub' && theme !== 'dark'}
-    data-rtheme={mode === 'epub' ? theme : 'dark'}
-    style:background={mode === 'epub' ? PALETTE[theme].bg : '#000'}
-    style:--rbg={mode === 'epub' ? PALETTE[theme].bg : '#000'}
-    onclick={zone}
-    role="presentation"
+<ReaderFrame
+    {title}
+    subtitle={chapter}
+    theme={mode === 'epub' ? settings.theme : 'dark'}
+    bars={bars || mode !== 'epub'}
+    progress={mode === 'epub' ? percent : null}
+    loading={loading && (loadPct ? t('reader.loading_share', { n: loadPct }) : true)}
+    error={err}
+    onBack={exit}
+    {onTap}
 >
-    {#if loading}
-        <div class="pw-reader-msg">{loadPct ? t('books.reader.loading_pct', { pct: loadPct }) : '// loading...'}</div>
-    {:else if err}
-        <div class="pw-reader-msg">
-            {err}
-            <button
-                class="pw-reader-msg-btn"
-                onclick={(e) => {
-                    e.stopPropagation();
-                    exit();
-                }}>back</button
-            >
-        </div>
-    {:else if mode === 'pdf'}
-        <iframe class="pw-pdf-frame" src={api.bookFileUrl(olKey)} {title}></iframe>
-    {:else if mode === 'other'}
-        <div class="pw-reader-msg">
-            {t('books.reader.unsupported_format')} ({detail?.book.ext})
-            <button
-                class="pw-reader-msg-btn"
-                onclick={(e) => {
-                    e.stopPropagation();
-                    download();
-                }}
-            >
-                {t('books.action.download')}
-            </button>
-            <button
-                class="pw-reader-msg-btn"
-                onclick={(e) => {
-                    e.stopPropagation();
-                    exit();
-                }}>back</button
-            >
+    {#if mode === 'pdf' && !loading && !err}
+        <iframe src={api.bookFileUrl(olKey)} {title}></iframe>
+    {:else if mode === 'other' && !loading && !err}
+        <div class="unsupported">
+            <p>{t('reader.unsupported', { format: detail?.book.ext ?? '' })}</p>
+            <a class="pw-btn is-go" href={api.bookDownloadUrl(olKey)} download>{t('books.action.download')}</a>
         </div>
     {/if}
-
     <div
         bind:this={host}
-        class="pw-book-host"
-        class:hidden={mode !== 'epub' || loading || !!err}
-        style:max-width="{MARGINS[margin].width}px"
-        style:padding-left="{MARGINS[margin].pad}px"
-        style:padding-right="{MARGINS[margin].pad}px"
+        class="text"
+        data-theme={settings.theme}
+        class:off={mode !== 'epub' || loading || !!err}
+        style:max-width="{margins.width}px"
+        style:padding-inline="{margins.pad}px"
     ></div>
 
-    {#if showBars && mode !== 'other'}
-        <div class="pw-reader-top" role="presentation" onclick={(e) => e.stopPropagation()}>
-            <button class="pw-reader-btn" onclick={exit} aria-label="back">
-                <svg
-                    width="18"
-                    height="18"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                >
-                    <polyline points="15 18 9 12 15 6" />
-                </svg>
+    {#snippet tools()}
+        {#if mode === 'epub' && !loading}
+            <button
+                class="pw-tool"
+                onclick={toggleBookmark}
+                aria-pressed={!!bookmarkHere}
+                aria-label={t('reader.bookmark')}
+                title={t('reader.bookmark')}
+            >
+                <Icon name="bookmark" class="w-5 h-5" />
             </button>
-            <span class="pw-reader-title">{title}</span>
-            {#if fsOk}
-                <button class="pw-reader-btn" onclick={toggleFs} aria-label={t('reader.fullscreen')}>
-                    {#if isFs}
-                        <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2.2"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            ><path d="M8 3v3a2 2 0 0 1-2 2H3" /><path d="M21 8h-3a2 2 0 0 1-2-2V3" /><path
-                                d="M3 16h3a2 2 0 0 1 2 2v3"
-                            /><path d="M16 21v-3a2 2 0 0 1 2-2h3" /></svg
-                        >
-                    {:else}
-                        <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2.2"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            ><path d="M8 3H5a2 2 0 0 0-2 2v3" /><path d="M21 8V5a2 2 0 0 0-2-2h-3" /><path
-                                d="M3 16v3a2 2 0 0 0 2 2h3"
-                            /><path d="M16 21h3a2 2 0 0 0 2-2v-3" /></svg
-                        >
-                    {/if}
-                </button>
-            {/if}
-            {#if mode === 'epub'}
-                <button class="pw-reader-btn" onclick={toggleBookmark} aria-label={t('books.marks.bookmark')}>
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill={bmHere ? 'currentColor' : 'none'}
-                        stroke="currentColor"
-                        stroke-width="2.2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></svg
-                    >
-                </button>
-                <button
-                    class="pw-reader-btn pw-reader-chip"
-                    onclick={() => (rsOpen = !rsOpen)}
-                    aria-label={t('books.reader.settings')}>Aa</button
-                >
-            {/if}
-        </div>
+            <button
+                class="pw-tool"
+                onclick={() => (panel = 'contents')}
+                aria-label={t('reader.contents')}
+                title={t('reader.contents')}
+            >
+                <Icon name="contents" class="w-5 h-5" />
+            </button>
+            <button
+                class="pw-tool"
+                onclick={() => (panel = 'settings')}
+                aria-label={t('reader.settings')}
+                title={t('reader.settings')}
+            >
+                <Icon name="type" class="w-5 h-5" />
+            </button>
+        {/if}
+    {/snippet}
 
-        {#if mode === 'epub' && !rsOpen}
-            <div class="pw-reader-bottom" role="presentation" onclick={(e) => e.stopPropagation()}>
-                <button class="pw-reader-ch" onclick={prev}>
-                    <svg
-                        width="15"
-                        height="15"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"><polyline points="15 18 9 12 15 6" /></svg
-                    >
-                    prev
+    {#snippet bottom()}
+        {#if mode === 'epub'}
+            <button class="pw-tool" onclick={prev} aria-label={t('reader.previous')} title={t('reader.previous')}>
+                <Icon name="chevron-left" class="w-5 h-5" strokeWidth={2} />
+            </button>
+            <p class="place">
+                {Math.round(percent * 100)}%{#if left}<span>&nbsp;· {left}</span>{/if}
+            </p>
+            <button class="pw-tool" onclick={next} aria-label={t('reader.next')} title={t('reader.next')}>
+                <Icon name="chevron-right" class="w-5 h-5" strokeWidth={2} />
+            </button>
+        {/if}
+    {/snippet}
+
+    {#snippet overlay()}
+        {#if pendingSel}
+            <div class="float">
+                <HighlightDots onPick={addHighlight} />
+                <button class="pw-tool" onclick={clearSel} aria-label={t('common.cancel')} title={t('common.cancel')}>
+                    <Icon name="close" class="w-[18px] h-[18px]" strokeWidth={2} />
                 </button>
-                <button class="pw-reader-mid" disabled={!tocList.length} onclick={() => (tocOpen = true)}>
-                    {#if chapter}
-                        <span class="pw-reader-chap">{chapter}</span>
-                    {/if}
-                    <span class="pw-reader-stats">
-                        {#if flow === 'paginated' && pagesInCh > 1 && pagesLeft > 0}
-                            <span
-                                >{progMode === 'time'
-                                    ? t('books.reader.time_left', { n: minsLeft })
-                                    : plural('books.reader.left', pagesLeft)}</span
-                            >
-                            <span>·</span>
-                        {/if}
-                        <span>{Math.round(percent * 100)}%</span>
-                    </span>
-                </button>
-                <button class="pw-reader-ch" onclick={next}>
-                    next
-                    <svg
-                        width="15"
-                        height="15"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"><polyline points="9 18 15 12 9 6" /></svg
-                    >
-                </button>
+            </div>
+        {:else if resume}
+            <div class="float">
+                <button class="pw-btn is-go" onclick={acceptResume}>{t('reader.resume', { n: resume.pct })}</button>
             </div>
         {/if}
-    {/if}
-
-    {#if pendingSel && mode === 'epub' && !loading && !err}
-        <div class="pw-sel-bar" role="presentation" onclick={(e) => e.stopPropagation()}>
-            {#each Object.keys(COLORS) as c (c)}
-                <button class="pw-sel-dot" style:background={COLORS[c]} aria-label={c} onclick={() => addHighlight(c)}
-                ></button>
-            {/each}
-            <button class="pw-sel-x" onclick={clearSel} aria-label="cancel">
-                <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12" /></svg
-                >
-            </button>
-        </div>
-    {/if}
-
-    {#if resume && mode === 'epub' && !loading && !err}
-        <button
-            class="pw-resume-chip"
-            onclick={(e) => {
-                e.stopPropagation();
-                acceptResume();
-            }}
-        >
-            {t('books.reader.resume_chip', { pct: resume.pct })}
-        </button>
-    {/if}
-
-    {#if tocOpen && mode === 'epub' && !loading && !err}
-        <div
-            class="pw-toc-scrim"
-            role="presentation"
-            onclick={(e) => {
-                e.stopPropagation();
-                tocOpen = false;
-            }}
-        >
-            <div class="pw-toc-pop" role="presentation" onclick={(e) => e.stopPropagation()}>
-                <div class="pw-rs-grab"></div>
-                <div class="pw-toc-tabs">
-                    <div class="pw-rs-seg">
-                        <button class:on={tocTab === 'chapters'} onclick={() => (tocTab = 'chapters')}
-                            >{t('books.marks.tab_chapters')}</button
-                        >
-                        <button class:on={tocTab === 'marks'} onclick={() => (tocTab = 'marks')}
-                            >{t('books.marks.tab_marks')}</button
-                        >
-                    </div>
-                </div>
-                {#if tocTab === 'chapters'}
-                    <div class="pw-toc-list">
-                        {#each tocList as item, i (i)}
-                            <button
-                                class="pw-toc-row"
-                                class:on={item.href.split('#')[0] === curHref}
-                                style:padding-left="{12 + item.depth * 16}px"
-                                onclick={() => openChapter(item.href)}>{item.label}</button
-                            >
-                        {/each}
-                    </div>
-                {:else}
-                    <div class="pw-toc-list">
-                        {#if sortedMarks.length === 0}
-                            <div class="pw-marks-empty">{t('books.marks.empty')}</div>
-                        {/if}
-                        {#each sortedMarks as m (m.id)}
-                            <div class="pw-mark-row">
-                                <button
-                                    class="pw-mark-main"
-                                    onclick={() => {
-                                        tocOpen = false;
-                                        rendition?.display(m.cfi);
-                                    }}
-                                >
-                                    {#if m.kind === 'bookmark'}
-                                        <svg
-                                            class="pw-mark-bm"
-                                            width="14"
-                                            height="14"
-                                            viewBox="0 0 24 24"
-                                            fill="currentColor"
-                                            ><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></svg
-                                        >
-                                    {:else}
-                                        <span class="pw-mark-dot" style:background={COLORS[m.color ?? 'yellow']}></span>
-                                    {/if}
-                                    <span class="pw-mark-text">
-                                        <span class="pw-mark-snip">{m.snippet || m.chapter || m.kind}</span>
-                                        {#if m.note}<span class="pw-mark-note">{m.note}</span>{/if}
-                                    </span>
-                                </button>
-                                <button
-                                    class="pw-mark-x"
-                                    onclick={() => deleteMark(m)}
-                                    aria-label={t('books.marks.delete')}
-                                >
-                                    <svg
-                                        width="13"
-                                        height="13"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2.2"
-                                        stroke-linecap="round"
-                                        stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12" /></svg
-                                    >
-                                </button>
-                            </div>
-                        {/each}
-                    </div>
-                {/if}
-            </div>
-        </div>
-    {/if}
-
-    {#if editMark}
-        <div
-            class="pw-toc-scrim"
-            role="presentation"
-            onclick={(e) => {
-                e.stopPropagation();
-                editMark = null;
-            }}
-        >
-            <div class="pw-toc-pop pw-mark-sheet" role="presentation" onclick={(e) => e.stopPropagation()}>
-                <div class="pw-rs-grab"></div>
-                {#if editMark.snippet}
-                    <p class="pw-mark-quote">{editMark.snippet}</p>
-                {/if}
-                <div class="pw-sel-row">
-                    {#each Object.keys(COLORS) as c (c)}
-                        <button
-                            class="pw-sel-dot"
-                            class:on={editMark.color === c}
-                            style:background={COLORS[c]}
-                            aria-label={c}
-                            onclick={() => editMark && recolor(editMark, c)}
-                        ></button>
-                    {/each}
-                </div>
-                <textarea class="pw-mark-ta" rows="3" placeholder={t('books.marks.note_ph')} bind:value={noteDraft}
-                ></textarea>
-                <div class="pw-mark-actions">
-                    <button class="pw-reader-msg-btn pw-mark-del" onclick={() => editMark && deleteMark(editMark)}
-                        >{t('books.marks.delete')}</button
-                    >
-                    <button class="pw-reader-msg-btn pw-mark-save" onclick={saveNote}>{t('books.marks.save')}</button>
-                </div>
-            </div>
-        </div>
-    {/if}
-
-    {#if rsOpen && mode === 'epub' && !loading && !err}
-        <div
-            class="pw-rs-scrim"
-            role="presentation"
-            onclick={(e) => {
-                e.stopPropagation();
-                rsOpen = false;
-            }}
-        >
-            <div class="pw-rs-pop" role="presentation" onclick={(e) => e.stopPropagation()}>
-                <div class="pw-rs-grab"></div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.size')}</span>
-                    <div class="pw-rs-seg">
-                        <button onclick={() => bumpFont(-10)} aria-label={t('books.reader.font_small')}>A-</button>
-                        <span class="pw-rs-val">{fontSize}%</span>
-                        <button onclick={() => bumpFont(10)} aria-label={t('books.reader.font_large')}>A+</button>
-                    </div>
-                </div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.font')}</span>
-                    {@render seg(FONT_OPTS, family, setFamily)}
-                </div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.theme')}</span>
-                    {@render seg(THEME_OPTS, theme, setTheme)}
-                </div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.lineheight')}</span>
-                    {@render seg(LH_OPTS, String(lineHeight), setLineHeight)}
-                </div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.margins')}</span>
-                    {@render seg(MARGIN_OPTS, margin, setMargin)}
-                </div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.flow')}</span>
-                    {@render seg(FLOW_OPTS, flow, setFlow)}
-                </div>
-                <div class="pw-rs-row">
-                    <span class="pw-rs-label">{t('books.reader.progress')}</span>
-                    {@render seg(PROG_OPTS, progMode, setProg)}
-                </div>
-            </div>
-        </div>
-    {/if}
-
-    {#if mode === 'epub' && !loading && !err}
-        <div class="pw-reader-bar">
-            <div style="width: {Math.round(percent * 100)}%;"></div>
-        </div>
-    {/if}
-</div>
+        {#if panel === 'contents'}
+            <FloatPanel title={t('reader.contents')} onClose={closePanel}>
+                <BookContents
+                    toc={tocList}
+                    current={curHref}
+                    marks={sortedMarks}
+                    onOpen={openPlace}
+                    onDelete={deleteMark}
+                />
+            </FloatPanel>
+        {:else if panel === 'mark' && editMark}
+            {@const mark = editMark}
+            <FloatPanel title={t('reader.highlight')} onClose={closePanel}>
+                <MarkEditor
+                    {mark}
+                    onColour={(colour) => recolour(mark, colour)}
+                    onSave={(note) => saveNote(mark, note)}
+                    onDelete={() => deleteMark(mark)}
+                />
+            </FloatPanel>
+        {:else if panel === 'settings'}
+            <FloatPanel title={t('reader.settings')} onClose={closePanel}>
+                <Stepper
+                    label={t('reader.font_size')}
+                    value={settings.fontSize}
+                    unit="%"
+                    {...FONT_SIZE}
+                    onChange={(fontSize) => restyle({ fontSize })}
+                />
+                <Segments
+                    label={t('reader.theme_label')}
+                    options={THEME_OPTIONS}
+                    value={settings.theme}
+                    onChange={(theme) => restyle({ theme })}
+                />
+                <Segments
+                    label={t('reader.font')}
+                    options={FAMILY_OPTIONS}
+                    value={settings.family}
+                    onChange={(family) => restyle({ family })}
+                />
+                <Segments
+                    label={t('reader.spacing')}
+                    options={SPACING_OPTIONS}
+                    value={settings.lineHeight}
+                    onChange={(lineHeight) => restyle({ lineHeight })}
+                />
+                <Segments
+                    label={t('reader.margin')}
+                    options={MARGIN_OPTIONS}
+                    value={settings.margin}
+                    onChange={(margin) => relayout({ margin })}
+                />
+                <Segments
+                    label={t('reader.mode_label')}
+                    options={FLOW_OPTIONS}
+                    value={settings.flow}
+                    onChange={(flow) => relayout({ flow })}
+                />
+                <Segments
+                    label={t('reader.left.label')}
+                    options={LEFT_OPTIONS}
+                    value={settings.prog}
+                    onChange={(prog) => change({ prog })}
+                />
+            </FloatPanel>
+        {/if}
+    {/snippet}
+</ReaderFrame>
 
 <style>
-    .pw-reader {
-        position: fixed;
-        inset: 0;
-        z-index: 200;
-        background: #000;
-        user-select: none;
-        overflow: hidden;
-    }
-    .pw-book-host {
+    .text {
         position: absolute;
         inset: 0;
         margin: 0 auto;
-        max-width: 900px;
-        padding: calc(62px + env(safe-area-inset-top)) 16px calc(72px + env(safe-area-inset-bottom));
+        padding-block: calc(70px + env(safe-area-inset-top)) calc(74px + env(safe-area-inset-bottom));
     }
-    .hidden {
+    .off {
         visibility: hidden;
     }
-    .pw-pdf-frame {
+    iframe {
         position: absolute;
-        top: calc(54px + env(safe-area-inset-top));
-        left: 0;
-        right: 0;
-        bottom: 0;
+        inset: calc(58px + env(safe-area-inset-top)) 0 0;
         width: 100%;
-        height: calc(100% - 54px - env(safe-area-inset-top));
+        height: calc(100% - 58px - env(safe-area-inset-top));
         border: 0;
-        background: #333;
     }
-    .pw-reader-msg {
-        position: absolute;
-        inset: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 14px;
-        color: rgba(220, 220, 225, 0.5);
-        font-size: 14px;
-        padding: 0 24px;
+    .unsupported {
+        display: grid;
+        justify-items: center;
+        gap: 16px;
+        padding: 24px;
+        color: var(--pw-fg-soft);
         text-align: center;
     }
-    .lightbg .pw-reader-msg {
-        color: rgba(70, 62, 48, 0.65);
-    }
-    .pw-reader-msg-btn {
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        color: #ececef;
-        border-radius: 999px;
-        padding: 9px 20px;
-        font-size: 14px;
-        cursor: pointer;
-    }
-    .lightbg .pw-reader-msg-btn {
-        background: rgba(0, 0, 0, 0.06);
-        border-color: rgba(0, 0, 0, 0.14);
-        color: #2c2a26;
-    }
-    .pw-reader-top {
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
-        background: linear-gradient(180deg, var(--rbg, #000) 58%, transparent);
-        z-index: 10;
-    }
-    .pw-reader-title {
-        flex: 1;
-        font-size: 13px;
-        color: rgba(232, 232, 234, 0.85);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .lightbg .pw-reader-title {
-        color: rgba(40, 38, 33, 0.85);
-    }
-    .pw-reader-btn {
-        width: 40px;
-        height: 40px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.07);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        color: rgba(232, 232, 234, 0.85);
-        display: grid;
-        place-items: center;
-        cursor: pointer;
-        flex-shrink: 0;
-    }
-    .lightbg .pw-reader-btn {
-        background: rgba(0, 0, 0, 0.05);
-        border-color: rgba(0, 0, 0, 0.1);
-        color: rgba(45, 42, 36, 0.8);
-    }
-    .pw-reader-chip {
-        width: auto;
-        padding: 0 13px;
-        font-size: 12px;
-        letter-spacing: 0.02em;
-    }
-    .pw-toc-scrim {
-        position: fixed;
-        inset: 0;
-        z-index: 40;
-        background: rgba(0, 0, 0, 0.55);
-        display: flex;
-        flex-direction: column;
-        justify-content: flex-end;
-    }
-    .pw-toc-pop {
-        display: flex;
-        flex-direction: column;
-        background: rgba(12, 13, 17, 0.98);
-        border-top: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 16px 16px 0 0;
-        padding: 8px 8px calc(10px + env(safe-area-inset-bottom));
-        max-height: 70vh;
-        animation: pw-rs-up 0.22s cubic-bezier(0.2, 0.7, 0.2, 1);
-        cursor: default;
-    }
-    @media (min-width: 640px) {
-        .pw-toc-scrim {
-            justify-content: center;
-            align-items: center;
-            padding: 24px;
-        }
-        .pw-toc-pop {
-            width: 100%;
-            max-width: 440px;
-            max-height: min(70vh, 600px);
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            border-radius: 16px;
-            animation: pw-rs-in 0.18s cubic-bezier(0.2, 0.7, 0.2, 1);
-        }
-    }
-    .pw-toc-list {
-        overflow-y: auto;
-        min-height: 60px;
-        padding-top: 4px;
-    }
-    .pw-toc-row {
-        width: 100%;
-        display: block;
-        text-align: left;
-        background: none;
-        border: 0;
-        padding: 11px 12px;
-        border-radius: 10px;
-        font-size: 14px;
-        color: rgba(220, 220, 225, 0.75);
-        cursor: pointer;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .pw-toc-row:hover {
-        background: rgba(255, 255, 255, 0.04);
-    }
-    .pw-toc-row.on {
-        color: var(--pw-accent);
-        background: rgba(255, 255, 255, 0.05);
-    }
-
-    .pw-reader[data-rtheme='dark'] :global(g.pw-hl) {
-        mix-blend-mode: screen;
-        fill-opacity: 0.42;
-    }
-    .pw-reader[data-rtheme='light'] :global(g.pw-hl) {
-        mix-blend-mode: multiply;
-        fill-opacity: 0.3;
-    }
-    .pw-reader[data-rtheme='sepia'] :global(g.pw-hl) {
-        mix-blend-mode: multiply;
-        fill-opacity: 0.35;
-    }
-
-    .pw-sel-bar {
-        position: absolute;
-        left: 50%;
-        transform: translateX(-50%);
-        bottom: calc(84px + env(safe-area-inset-bottom));
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        background: rgba(12, 13, 17, 0.96);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 999px;
-        padding: 9px 14px;
-        z-index: 30;
-        animation: pw-rs-in 0.15s cubic-bezier(0.2, 0.7, 0.2, 1);
-    }
-    .pw-sel-dot {
-        width: 26px;
-        height: 26px;
-        border-radius: 999px;
-        border: 2px solid transparent;
-        cursor: pointer;
-        flex-shrink: 0;
-    }
-    .pw-sel-dot.on {
-        border-color: #fff;
-    }
-    .pw-sel-x {
-        width: 26px;
-        height: 26px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        color: rgba(232, 232, 234, 0.8);
-        display: grid;
-        place-items: center;
-        cursor: pointer;
-        flex-shrink: 0;
-    }
-    .pw-sel-row {
-        display: flex;
-        gap: 10px;
-    }
-    .pw-resume-chip {
-        position: absolute;
-        left: 50%;
-        transform: translateX(-50%);
-        bottom: calc(84px + env(safe-area-inset-bottom));
-        background: rgba(12, 13, 17, 0.96);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        color: #ececef;
-        border-radius: 999px;
-        padding: 9px 16px;
-        font-size: 13px;
-        cursor: pointer;
-        z-index: 30;
-        animation: pw-rs-in 0.15s cubic-bezier(0.2, 0.7, 0.2, 1);
-    }
-    .pw-toc-tabs {
-        padding: 6px 8px 4px;
-        flex-shrink: 0;
-    }
-    .pw-marks-empty {
-        padding: 18px 12px;
-        font-size: 13px;
-        color: rgba(220, 220, 225, 0.4);
-    }
-    .pw-mark-row {
-        display: flex;
-        align-items: center;
-        gap: 2px;
-    }
-    .pw-mark-main {
-        flex: 1;
-        min-width: 0;
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        text-align: left;
-        background: none;
-        border: 0;
-        padding: 10px 6px 10px 12px;
-        border-radius: 10px;
-        cursor: pointer;
-        color: rgba(220, 220, 225, 0.75);
-    }
-    .pw-mark-main:hover {
-        background: rgba(255, 255, 255, 0.04);
-    }
-    .pw-mark-dot {
-        width: 10px;
-        height: 10px;
-        border-radius: 999px;
-        flex-shrink: 0;
-        margin-top: 4px;
-    }
-    .pw-mark-bm {
-        color: var(--pw-accent);
-        flex-shrink: 0;
-        margin-top: 2px;
-    }
-    .pw-mark-text {
-        min-width: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-    }
-    .pw-mark-snip {
-        font-size: 13px;
-        display: -webkit-box;
-        -webkit-line-clamp: 2;
-        line-clamp: 2;
-        -webkit-box-orient: vertical;
-        overflow: hidden;
-    }
-    .pw-mark-note {
-        font-size: 12px;
-        color: rgba(220, 220, 225, 0.45);
-        display: -webkit-box;
-        -webkit-line-clamp: 1;
-        line-clamp: 1;
-        -webkit-box-orient: vertical;
-        overflow: hidden;
-    }
-    .pw-mark-x {
-        width: 34px;
-        height: 34px;
-        flex-shrink: 0;
-        background: none;
-        border: 0;
-        color: rgba(220, 220, 225, 0.4);
-        display: grid;
-        place-items: center;
-        cursor: pointer;
-        border-radius: 999px;
-    }
-    .pw-mark-x:hover {
-        color: #f87171;
-        background: rgba(255, 255, 255, 0.04);
-    }
-    .pw-mark-sheet {
-        padding: 8px 14px calc(18px + env(safe-area-inset-bottom));
-        gap: 12px;
-    }
-    .pw-mark-quote {
+    p {
         margin: 0;
-        font-size: 13px;
-        line-height: 1.45;
-        color: rgba(232, 232, 234, 0.75);
-        border-left: 3px solid rgba(255, 255, 255, 0.15);
-        padding-left: 10px;
-        max-height: 80px;
-        overflow: hidden;
     }
-    .pw-mark-ta {
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 10px;
-        color: #ececef;
-        font: inherit;
-        font-size: 14px;
-        padding: 9px 11px;
-        resize: none;
-        outline: none;
-        user-select: text;
-    }
-    .pw-mark-actions {
-        display: flex;
-        justify-content: space-between;
-        gap: 10px;
-    }
-    .pw-mark-del {
-        color: #f87171;
-    }
-    .pw-mark-save {
-        background: rgba(255, 255, 255, 0.16);
-    }
-
-    .pw-rs-scrim {
-        position: fixed;
-        inset: 0;
-        z-index: 40;
-        background: rgba(0, 0, 0, 0.55);
-        display: flex;
-        flex-direction: column;
-        justify-content: flex-end;
-    }
-    .pw-rs-pop {
-        display: flex;
-        flex-direction: column;
-        gap: 13px;
-        background: rgba(12, 13, 17, 0.98);
-        border-top: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 16px 16px 0 0;
-        padding: 8px 14px calc(18px + env(safe-area-inset-bottom));
-        animation: pw-rs-up 0.22s cubic-bezier(0.2, 0.7, 0.2, 1);
-        cursor: default;
-    }
-    @keyframes pw-rs-up {
-        from {
-            transform: translateY(40px);
-            opacity: 0;
-        }
-    }
-    .pw-rs-grab {
-        width: 36px;
-        height: 4px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.18);
-        margin: 4px auto 2px;
-        flex-shrink: 0;
-    }
-    @media (min-width: 640px) {
-        .pw-rs-scrim {
-            background: transparent;
-            justify-content: flex-start;
-            align-items: flex-end;
-            padding: calc(58px + env(safe-area-inset-top)) 12px 0;
-        }
-        .pw-rs-pop {
-            width: 330px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            border-radius: 16px;
-            padding: 14px;
-            animation: pw-rs-in 0.18s cubic-bezier(0.2, 0.7, 0.2, 1);
-        }
-        .pw-rs-grab {
-            display: none;
-        }
-    }
-    @keyframes pw-rs-in {
-        from {
-            transform: translateY(-8px);
-            opacity: 0;
-        }
-    }
-    .pw-rs-row {
-        display: flex;
-        flex-direction: column;
-        gap: 7px;
-    }
-    .pw-rs-label {
-        font-size: 11px;
-        color: rgba(220, 220, 225, 0.45);
-        letter-spacing: 0.04em;
-        padding-left: 2px;
-    }
-    .pw-rs-seg {
-        display: flex;
-        align-items: stretch;
-        gap: 2px;
-        background: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        border-radius: 11px;
-        padding: 3px;
-    }
-    .pw-rs-seg button {
-        flex: 1;
-        background: transparent;
-        border: 0;
-        color: rgba(232, 232, 234, 0.7);
-        border-radius: 8px;
-        padding: 8px 6px;
-        font-size: 13px;
-        cursor: pointer;
-        white-space: nowrap;
-        transition:
-            background 0.12s ease,
-            color 0.12s ease;
-    }
-    .pw-rs-seg button.on {
-        background: rgba(255, 255, 255, 0.14);
-        color: #fff;
-    }
-    .pw-rs-val {
-        min-width: 64px;
-        display: grid;
-        place-items: center;
-        font-size: 13px;
-        color: #ececef;
-        font-variant-numeric: tabular-nums;
-    }
-    .pw-reader-bottom {
-        position: absolute;
-        left: 0;
-        right: 0;
-        bottom: 0;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        padding: 12px 12px calc(14px + env(safe-area-inset-bottom));
-        background: linear-gradient(0deg, var(--rbg, #000) 58%, transparent);
-        z-index: 10;
-    }
-    .pw-reader-mid {
+    .place {
         flex: 1;
         min-width: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 2px;
-        text-align: center;
-        background: none;
-        border: 0;
-        font: inherit;
-        cursor: pointer;
-        padding: 2px 6px;
-    }
-    .pw-reader-mid:disabled {
-        cursor: default;
-    }
-    .pw-reader-chap {
-        font-size: 11px;
-        color: rgba(232, 232, 234, 0.7);
-        max-width: 100%;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .lightbg .pw-reader-chap {
-        color: rgba(45, 42, 36, 0.75);
-    }
-    .pw-reader-stats {
-        display: flex;
-        gap: 6px;
-        font-size: 11px;
-        color: rgba(220, 220, 225, 0.45);
+        color: var(--pw-fg);
+        font-size: 13.5px;
         font-variant-numeric: tabular-nums;
+        font-weight: 600;
+        text-align: center;
     }
-    .lightbg .pw-reader-stats {
-        color: rgba(45, 42, 36, 0.5);
+    .place span {
+        color: var(--pw-fg-dim);
+        font-weight: 400;
     }
-    .pw-reader-ch {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        background: rgba(255, 255, 255, 0.07);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        color: rgba(232, 232, 234, 0.85);
-        border-radius: 999px;
-        padding: 10px 18px;
-        font-size: 14px;
-        cursor: pointer;
-        flex-shrink: 0;
-    }
-    .lightbg .pw-reader-ch {
-        background: rgba(0, 0, 0, 0.05);
-        border-color: rgba(0, 0, 0, 0.1);
-        color: rgba(45, 42, 36, 0.8);
-    }
-    .pw-reader-bar {
+    .float {
         position: absolute;
-        left: 0;
-        right: 0;
-        bottom: 0;
-        height: 2px;
-        background: rgba(255, 255, 255, 0.08);
-        z-index: 11;
+        z-index: 30;
+        bottom: calc(82px + env(safe-area-inset-bottom));
+        left: 50%;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 8px 8px 16px;
+        border-radius: 12px;
+        background: var(--pw-bg);
+        box-shadow:
+            0 0 0 1px var(--pw-line),
+            0 18px 44px -14px rgb(0 0 0 / 0.55);
+        translate: -50%;
+        animation: pw-fade-up var(--pw-medium) var(--pw-ease);
     }
-    .lightbg .pw-reader-bar {
-        background: rgba(0, 0, 0, 0.08);
+    .float:has(.pw-btn) {
+        padding: 6px;
     }
-    .pw-reader-bar > div {
-        height: 100%;
-        background: var(--pw-accent);
-        transition: width 0.15s ease;
+    .text :global(g.pw-hl) {
+        fill-opacity: 0.35;
+        mix-blend-mode: multiply;
+    }
+    .text[data-theme='dark'] :global(g.pw-hl) {
+        fill-opacity: 0.42;
+        mix-blend-mode: screen;
     }
 </style>

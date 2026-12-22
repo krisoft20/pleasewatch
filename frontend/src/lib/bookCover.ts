@@ -1,3 +1,6 @@
+/** Time the server needs to find a missing cover. */
+export const COVER_RETRY_MS = 1800;
+
 const PROXY_COVER = /\/api\/books\/cover\/(\d+)(?:\.jpg)?(?:[?#]|$)/;
 const LEGACY_PROXY_COVER = /\/api\/books\/cover\/\d+(?:[?#]|$)/;
 const OPEN_LIBRARY_COVER = /\/b\/id\/(\d+)-[SML]\.jpg(?:[?#]|$)/i;

@@ -1,38 +1,24 @@
 <script lang="ts">
-    import { goto } from '$app/navigation';
     import type { TmdbSearchItem } from '#lib/api.ts';
     import Icon from '#lib/components/Icon.svelte';
+    import { t } from '#lib/i18n.svelte.ts';
+    import { titleHref } from '#lib/mediaKind.ts';
 
     let { items }: { items: TmdbSearchItem[] } = $props();
 
-    const heroItems = $derived(items.filter((i) => !!i.backdrop_url).slice(0, 5));
+    const SLIDES = 5;
+    const SLIDE_MS = 6000;
+
+    const heroItems = $derived(items.filter((i) => !!i.backdrop_url).slice(0, SLIDES));
     let idx = $state(0);
-    let timer: ReturnType<typeof setInterval> | null = null;
 
     $effect(() => {
         if (heroItems.length <= 1) return;
-        timer = setInterval(() => {
-            idx = (idx + 1) % heroItems.length;
-        }, 6000);
-        return () => {
-            if (timer) clearInterval(timer);
-        };
+        /** Also restarts the wait after a slide is picked by hand. */
+        const current = idx;
+        const timer = setTimeout(() => (idx = (current + 1) % heroItems.length), SLIDE_MS);
+        return () => clearTimeout(timer);
     });
-
-    function go(item: TmdbSearchItem) {
-        const route = item.media_type === 'tv' ? 'tv' : 'movie';
-        goto(`/${route}/${item.tmdb_id}`);
-    }
-
-    function pick(i: number) {
-        idx = i;
-        if (timer) {
-            clearInterval(timer);
-            timer = setInterval(() => {
-                idx = (idx + 1) % heroItems.length;
-            }, 6000);
-        }
-    }
 </script>
 
 {#if heroItems.length > 0}
@@ -51,15 +37,14 @@
                 {#if hero.vote_average}
                     <span class="pw-dh-rating">★ {hero.vote_average.toFixed(1)}</span>
                 {/if}
-                <span class="pw-dh-chip">{hero.media_type === 'tv' ? 'TV' : 'Movie'}</span>
+                <span class="pw-dh-chip">{t(`collection.kind.${hero.media_type === 'tv' ? 'tv' : 'movie'}`)}</span>
             </div>
             {#if hero.overview}
                 <p class="pw-dh-overview">{hero.overview}</p>
             {/if}
-            <button class="pw-dh-cta" onclick={() => go(hero)} type="button">
-                <Icon name="play" class="w-4 h-4" />
-                <span>View</span>
-            </button>
+            <a class="pw-btn is-go" href={titleHref(hero.media_type, hero.tmdb_id)}>
+                {t('media.open')}<Icon name="chevron-right" class="w-4 h-4" strokeWidth={2.4} />
+            </a>
         </div>
 
         {#if heroItems.length > 1}
@@ -69,8 +54,8 @@
                         type="button"
                         class="pw-dh-dot"
                         class:is-active={i === idx}
-                        onclick={() => pick(i)}
-                        aria-label="hero slide {i + 1}"
+                        onclick={() => (idx = i)}
+                        aria-label="{i + 1} / {heroItems.length}"
                     ></button>
                 {/each}
             </div>
@@ -109,7 +94,7 @@
     .pw-dh-grad-y {
         position: absolute;
         inset: 0;
-        background: linear-gradient(to top, var(--pw-bg) 0%, rgba(7, 8, 10, 0.5) 45%, rgba(7, 8, 10, 0.2) 100%);
+        background: linear-gradient(to top, var(--pw-bg) 0%, rgb(23 24 27 / 0.5) 45%, rgb(23 24 27 / 0.2) 100%);
         pointer-events: none;
     }
     .pw-dh-grad-x {
@@ -117,9 +102,9 @@
         inset: 0;
         background: linear-gradient(
             to right,
-            rgba(7, 8, 10, 0.92) 0%,
-            rgba(7, 8, 10, 0.55) 35%,
-            rgba(7, 8, 10, 0.15) 65%,
+            rgb(23 24 27 / 0.92) 0%,
+            rgb(23 24 27 / 0.55) 35%,
+            rgb(23 24 27 / 0.15) 65%,
             transparent 100%
         );
         pointer-events: none;
@@ -129,14 +114,12 @@
         left: 0;
         right: 0;
         bottom: 56px;
-        max-width: 1800px;
-        margin: 0 auto;
-        padding: 0 clamp(16px, 4vw, 36px);
+        padding: 0 var(--pw-gutter);
         z-index: 2;
     }
     .pw-dh-title {
         font-size: clamp(28px, 4vw, 52px);
-        font-weight: 600;
+        font-weight: 650;
         color: #fff;
         margin: 0 0 10px;
         letter-spacing: -0.02em;
@@ -166,8 +149,6 @@
         padding: 2px 8px;
         border-radius: 4px;
         font-size: 11px;
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
         color: rgba(232, 232, 234, 0.9);
     }
 
@@ -191,33 +172,10 @@
         }
     }
 
-    .pw-dh-cta {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        background: #fff;
-        color: #08090b;
-        font-weight: 600;
-        font-size: 13.5px;
-        padding: 10px 22px;
-        border-radius: 7px;
-        border: none;
-        cursor: pointer;
-        transition:
-            background 0.15s ease,
-            transform 0.08s ease;
-    }
-    .pw-dh-cta:hover {
-        background: rgba(255, 255, 255, 0.88);
-    }
-    .pw-dh-cta:active {
-        transform: translateY(1px);
-    }
-
     .pw-dh-dots {
         position: absolute;
         bottom: 22px;
-        right: clamp(16px, 4vw, 36px);
+        right: var(--pw-gutter);
         display: flex;
         gap: 6px;
         z-index: 3;

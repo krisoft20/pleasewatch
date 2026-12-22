@@ -1,17 +1,14 @@
 <script lang="ts">
     import { api, type DiscoverGenresResponse, type TmdbGenre, type TmdbSearchItem } from '#lib/api.ts';
     import { t } from '#lib/i18n.svelte.ts';
+    import { KIND_LABEL, shelfPoster } from '#lib/mediaKind.ts';
     import Icon from '#lib/components/Icon.svelte';
 
     type Kind = 'all' | 'movie' | 'tv';
 
     let { onOpen }: { onOpen: (item: TmdbSearchItem) => void } = $props();
 
-    const kinds: Array<{ key: Kind; label: string }> = [
-        { key: 'all', label: 'all' },
-        { key: 'movie', label: 'movies' },
-        { key: 'tv', label: 'shows' }
-    ];
+    const kinds: Kind[] = ['all', 'movie', 'tv'];
 
     const aliases = [
         { terms: ['sci fi', 'scifi', 'science fiction'], names: ['science fiction', 'sci fi'] },
@@ -43,7 +40,7 @@
             genres = await api.discoverGenres();
         } catch (e) {
             console.error('[discover] genres failed', e);
-            error = 'genres failed';
+            error = t('media.error.load');
         } finally {
             busy = false;
         }
@@ -155,7 +152,7 @@
             console.error('[discover] browse failed', e);
             if (mine === seq) {
                 results = [];
-                error = 'discover failed';
+                error = t('media.error.load');
             }
         } finally {
             if (mine === seq) busy = false;
@@ -191,10 +188,6 @@
         open = !open;
         if (open) loadGenres();
     }
-
-    function poster(u: string | null | undefined) {
-        return u ? u.replace('/w500/', '/w342/') : '';
-    }
 </script>
 
 <section class="pw-db" class:is-open={open}>
@@ -207,10 +200,10 @@
 
     {#if open}
         <div class="pw-db-panel">
-            <div class="pw-db-kind" aria-label="discover kind">
-                {#each kinds as k}
-                    <button type="button" class:is-active={kind === k.key} onclick={() => setKind(k.key)}>
-                        {k.label}
+            <div class="pw-db-kind" role="group" aria-label={t('collection.filter.label')}>
+                {#each kinds as k (k)}
+                    <button type="button" class:is-active={kind === k} onclick={() => setKind(k)}>
+                        {t(KIND_LABEL[k])}
                     </button>
                 {/each}
             </div>
@@ -253,7 +246,7 @@
                             <div class="pw-db-poster">
                                 {#if item.poster_url}
                                     <img
-                                        src={poster(item.poster_url)}
+                                        src={shelfPoster(item.poster_url)}
                                         alt={item.title}
                                         loading="lazy"
                                         decoding="async"
@@ -263,7 +256,7 @@
                                         <Icon name="screen-text" class="w-8 h-8" strokeWidth={1.8} />
                                     </div>
                                 {/if}
-                                <span>{item.media_type === 'tv' ? 'series' : 'movie'}</span>
+                                <span>{t(`collection.kind.${item.media_type === 'tv' ? 'tv' : 'movie'}`)}</span>
                             </div>
                             <strong>{item.title}</strong>
                             <div class="pw-db-meta">
@@ -288,10 +281,8 @@
 
 <style>
     .pw-db {
-        width: min(980px, calc(100% - 72px));
-        margin: 0 auto 28px;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(11, 13, 18, 0.72);
+        margin: 0 var(--pw-gutter) 28px;
+        background: var(--pw-up);
         border-radius: 8px;
         overflow: hidden;
     }
@@ -305,15 +296,14 @@
         padding: 0 16px;
         border: 0;
         color: rgba(244, 244, 245, 0.9);
-        background: rgba(255, 255, 255, 0.03);
+        background: none;
         cursor: pointer;
-        font-size: 12px;
-        font-weight: 750;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
+        font: inherit;
+        font-size: 15px;
+        font-weight: 600;
     }
     .pw-db-toggle:hover {
-        background: rgba(255, 255, 255, 0.055);
+        background: var(--pw-up2);
     }
     .pw-db-caret {
         width: 16px;
@@ -415,9 +405,9 @@
         font-size: 12px;
     }
     .pw-db-genres button.is-active {
-        color: #06131c;
-        background: #67b7ff;
-        border-color: #67b7ff;
+        color: var(--pw-on-accent);
+        background: var(--pw-accent);
+        border-color: var(--pw-accent);
     }
     .pw-db-state {
         display: flex;
@@ -472,9 +462,8 @@
         border-radius: 5px;
         background: rgba(4, 6, 10, 0.74);
         color: rgba(255, 255, 255, 0.86);
-        font-size: 10px;
-        font-weight: 700;
-        text-transform: uppercase;
+        font-size: 11px;
+        font-weight: 550;
     }
     .pw-db-missing {
         display: grid;
@@ -530,9 +519,6 @@
         font-size: 13px;
     }
     @media (max-width: 720px) {
-        .pw-db {
-            width: calc(100% - 24px);
-        }
         .pw-db-toggle {
             min-height: 44px;
             padding: 0 14px;

@@ -1,397 +1,280 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { api, type TvChannel } from '#lib/api.ts';
+    import { locale } from '#lib/format.ts';
     import { t } from '#lib/i18n.svelte.ts';
-    import Player from './Player.svelte';
+    import { loadPlayer, preloadLive } from '#lib/lazyPlayer.ts';
+    import { refresher } from '#lib/refresher.svelte.ts';
+    import { StreamSession } from '#lib/streamSession.svelte.ts';
+    import ChipGroup from './ChipGroup.svelte';
+    import EmptyState from './EmptyState.svelte';
+    import FindField from './FindField.svelte';
+    import Icon from './Icon.svelte';
 
-    const COUNTRY: Record<string, string> = { pl: 'Polska', uk: 'UK', us: 'USA' };
+    /** Lists that are still being checked are asked for again after this time. */
+    const POLL_MS = 10_000;
+    const ALL = 'all';
+    /** Country codes of the source that differ from the standard ones. */
+    const REGION: Record<string, string> = { uk: 'GB' };
+    /** List of public channels the addresses come from. */
+    const SOURCE_NAME = 'iptv-org';
 
     let channels = $state<TvChannel[]>([]);
     let pending = $state<string[]>([]);
     let loading = $state(true);
-    let fetchErr = $state<string | null>(null);
+    let failed = $state(false);
     let country = $state('pl');
-    let group = $state('all');
+    let group = $state(ALL);
     let q = $state('');
-    let opening = $state<string | null>(null);
-    let openErr = $state<string | null>(null);
-    let stream = $state<{ url: string; ch: TvChannel } | null>(null);
-    let retries = 0;
-    let recovering = false;
 
-    onMount(() => {
-        load();
-        const poll = setInterval(() => {
-            if (pending.length > 0 && !stream) load(true);
-        }, 10000);
-        return () => clearInterval(poll);
+    const stream = new StreamSession<TvChannel>({
+        open: async (channel) => ({ url: (await api.tvPlay(channel.id)).master_url }),
+        explain: (channel) => t('tv.error', { name: channel.name }),
+        retries: 3,
+        gapMs: 4000
     });
 
-    async function load(quiet = false) {
-        if (!quiet) loading = true;
-        fetchErr = null;
+    async function load() {
         try {
-            const r = await api.tvChannels();
-            channels = r.channels;
-            pending = r.pending;
-            if (!channels.some((c) => c.country === country) && channels.length > 0 && !pending.includes(country)) {
-                country = channels[0].country;
-            }
+            ({ channels, pending } = await api.tvChannels());
+            failed = false;
+            const known = channels.some((channel) => channel.country === country) || pending.includes(country);
+            if (!known && channels.length > 0) country = channels[0].country;
         } catch (e) {
-            if (!quiet) fetchErr = String((e as Error)?.message ?? e);
+            console.error('[tv] channels failed', e);
+            failed = true;
         } finally {
             loading = false;
         }
     }
 
-    async function watch(ch: TvChannel) {
-        if (opening) return;
-        opening = ch.id;
-        openErr = null;
-        retries = 0;
-        try {
-            const r = await api.tvPlay(ch.id);
-            stream = { url: r.master_url, ch };
-        } catch {
-            openErr = t('tv.error', { name: ch.name });
-        } finally {
-            opening = null;
-        }
+    onMount(() => {
+        preloadLive();
+        void load();
+        const poll = setInterval(() => pending.length > 0 && !stream.current && load(), POLL_MS);
+        return () => clearInterval(poll);
+    });
+    $effect(() => refresher.onRefresh(load));
+
+    function countryName(code: string): string {
+        const region = REGION[code] ?? code.toUpperCase();
+        return new Intl.DisplayNames(locale(), { type: 'region', fallback: 'code' }).of(region) ?? region;
     }
 
-    async function onStreamError() {
-        const cur = stream;
-        if (!cur || recovering) return;
-        recovering = true;
-        try {
-            if (retries >= 3) {
-                stream = null;
-                openErr = t('tv.error', { name: cur.ch.name });
-                return;
-            }
-            retries++;
-            await new Promise((r) => setTimeout(r, 4000));
-            if (stream !== cur) return;
-            const r = await api.tvPlay(cur.ch.id);
-            stream = { url: r.master_url + '?r=' + Date.now(), ch: cur.ch };
-        } catch {
-            stream = null;
-            openErr = t('tv.error', { name: cur.ch.name });
-        } finally {
-            recovering = false;
-        }
+    function groupsOf(channel: TvChannel): string[] {
+        const names = (channel.group ?? '')
+            .split(';')
+            .map((name) => name.trim())
+            .filter(Boolean);
+        return names.length > 0 ? names : [t('tv.other')];
     }
 
-    const countries = $derived.by(() => {
-        const n = new Map<string, number>();
-        for (const c of channels) n.set(c.country, (n.get(c.country) ?? 0) + 1);
-        return [...n.entries()];
-    });
-    const inCountry = $derived(channels.filter((c) => c.country === country));
-    const groups = $derived.by(() => {
-        const n = new Map<string, number>();
-        for (const c of inCountry) for (const g of splitGroups(c)) n.set(g, (n.get(g) ?? 0) + 1);
-        return [...n.entries()].sort((a, b) => b[1] - a[1]);
-    });
+    /** Translated name of a group. Names outside the usual list stay as they are. */
+    function groupName(name: string): string {
+        const key = `tv.group.${name.toLowerCase()}`;
+        const text = t(key);
+        return text === key ? name : text;
+    }
+
+    function countBy(values: string[]): [string, number][] {
+        const counts = new Map<string, number>();
+        for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+        return [...counts].sort((a, b) => b[1] - a[1]);
+    }
+
+    const countries = $derived([
+        ...countBy(channels.map((channel) => channel.country)).map(([value, count]) => ({
+            value,
+            count,
+            label: countryName(value)
+        })),
+        ...pending
+            .filter((code) => !channels.some((channel) => channel.country === code))
+            .map((value) => ({ value, count: null, label: `${countryName(value)}…` }))
+    ]);
+    const inCountry = $derived(channels.filter((channel) => channel.country === country));
+    const groups = $derived(countBy(inCountry.flatMap(groupsOf)));
     const shown = $derived.by(() => {
         const needle = q.trim().toLowerCase();
         return inCountry.filter(
-            (c) =>
-                (group === 'all' || splitGroups(c).includes(group)) &&
-                (!needle || c.name.toLowerCase().includes(needle))
+            (channel) =>
+                (group === ALL || groupsOf(channel).includes(group)) && channel.name.toLowerCase().includes(needle)
         );
     });
-    const sections = $derived.by(() => {
-        const by = new Map<string, TvChannel[]>();
-        for (const c of shown) {
-            const g = group === 'all' ? splitGroups(c)[0] : group;
-            if (!by.has(g)) by.set(g, []);
-            by.get(g)!.push(c);
-        }
-        const other = t('tv.other');
-        return [...by.entries()].sort((a, b) => +(a[0] === other) - +(b[0] === other) || b[1].length - a[1].length);
-    });
-
-    function splitGroups(c: TvChannel): string[] {
-        const g = (c.group ?? '')
-            .split(';')
-            .map((s) => s.trim())
-            .filter(Boolean);
-        return g.length ? g : [t('tv.other')];
-    }
-
-    function pickCountry(c: string) {
-        country = c;
-        group = 'all';
-    }
+    /** Every channel once, under its first group. Channels without a group are last. */
+    const sections = $derived(
+        (group === ALL ? groups.map(([name]) => name) : [group])
+            .map((name) => ({
+                name,
+                channels: group === ALL ? shown.filter((channel) => groupsOf(channel)[0] === name) : shown
+            }))
+            .filter((section) => section.channels.length > 0)
+            .sort((a, b) => Number(a.name === t('tv.other')) - Number(b.name === t('tv.other')))
+    );
 </script>
 
-{#snippet sectionHead(name: string, n: number)}
-    <div class="lv-head">
-        <span class="lv-head-name">{name}</span>
-        <span class="lv-head-n">{n}</span>
-        <span class="lv-head-rule"></span>
+<div class="pw-section pw-section-tight">
+    <div class="pw-list-head">
+        <ChipGroup bind:value={country} label={t('tv.country')} options={countries} onChange={() => (group = ALL)} />
+        <span class="pw-list-tools"><FindField bind:value={q} label={t('tv.search')} /></span>
     </div>
-{/snippet}
-
-<div class="pw-filter-bar">
-    <div class="pw-filter-bar-inner">
-        <div class="tv-filter">
-            <div class="tv-row">
-                <div class="tv-chips">
-                    {#each countries as [c, n] (c)}
-                        <button
-                            class="pw-chip tv-country"
-                            class:is-active={country === c}
-                            onclick={() => pickCountry(c)}
-                        >
-                            {COUNTRY[c] ?? c.toUpperCase()}<span class="pw-chip-n">{n}</span>
-                        </button>
-                    {/each}
-                    {#each pending as c (c)}
-                        <span class="pw-chip tv-country is-pending"
-                            >{COUNTRY[c] ?? c.toUpperCase()}<span class="tv-spin"></span></span
-                        >
-                    {/each}
-                </div>
-                <input class="pw-input tv-search" type="search" placeholder={t('tv.search')} bind:value={q} />
-            </div>
-            {#if groups.length > 1}
-                <div class="tv-chips">
-                    <button class="pw-chip" class:is-active={group === 'all'} onclick={() => (group = 'all')}>
-                        {t('live.filter.all')}<span class="pw-chip-n">{inCountry.length}</span>
-                    </button>
-                    {#each groups as [g, n] (g)}
-                        <button class="pw-chip" class:is-active={group === g} onclick={() => (group = g)}>
-                            {g}<span class="pw-chip-n">{n}</span>
-                        </button>
-                    {/each}
-                </div>
-            {/if}
+    {#if groups.length > 1}
+        <div class="pw-list-head">
+            <ChipGroup
+                bind:value={group}
+                label={t('tv.group')}
+                options={[
+                    { value: ALL, label: t('live.filter.all'), count: inCountry.length },
+                    ...groups.map(([value, count]) => ({ value, count, label: groupName(value) }))
+                ]}
+            />
         </div>
-    </div>
+    {/if}
+
+    {#if stream.error}<p class="pw-error" role="status">{stream.error}</p>{/if}
+
+    {#if loading}
+        <EmptyState loading />
+    {:else if failed && channels.length === 0}
+        <EmptyState icon="tv" title={t('tv.failed')} body={t('common.try_again')} />
+    {:else if inCountry.length === 0 && pending.length > 0}
+        <EmptyState icon="tv" title={t('tv.pending')} body={t('tv.pending.body')} />
+    {:else if shown.length === 0}
+        <EmptyState icon="tv" title={t('tv.empty')} />
+    {/if}
+
+    {#each sections as section (section.name)}
+        <section>
+            <h2 class="pw-h2">{groupName(section.name)}<span class="pw-count">{section.channels.length}</span></h2>
+            <div class="channels">
+                {#each section.channels as channel (channel.id)}
+                    <button
+                        class:opening={stream.opening === channel.id}
+                        disabled={stream.opening !== null}
+                        onclick={() => stream.open(channel)}
+                    >
+                        <span class="logo">
+                            {#if channel.logo}
+                                <img
+                                    src={channel.logo.replace(/^http:/, 'https:')}
+                                    alt=""
+                                    loading="lazy"
+                                    referrerpolicy="no-referrer"
+                                    onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)}
+                                />
+                            {/if}
+                            <Icon name="tv" class="w-6 h-6" />
+                        </span>
+                        <b class="pw-cut">{channel.name}</b>
+                        <span class="go"><Icon name="play" class="w-3.5 h-3.5" /></span>
+                    </button>
+                {/each}
+            </div>
+        </section>
+    {/each}
 </div>
 
-{#if openErr}
-    <section class="pw-section pw-section-tight"><p class="tv-note is-err">{openErr}</p></section>
-{/if}
-
-{#if loading && channels.length === 0}
-    <section class="pw-section pw-section-tight"><p class="tv-note">{t('tv.loading')}</p></section>
-{:else if fetchErr}
-    <section class="pw-section pw-section-tight"><p class="tv-note is-err">{fetchErr}</p></section>
-{:else if inCountry.length === 0}
-    <section class="pw-section pw-section-tight">
-        <p class="tv-note">{pending.includes(country) || channels.length === 0 ? t('tv.pending') : t('tv.empty')}</p>
-    </section>
-{:else}
-    <section class="pw-section pw-section-tight">
-        {#if shown.length === 0}
-            <p class="tv-note">{t('tv.empty')}</p>
-        {/if}
-        {#each sections as [name, list] (name)}
-            <div class="tv-group">
-                {@render sectionHead(name, list.length)}
-                <div class="tv-grid">
-                    {#each list as ch (ch.id)}
-                        <button class="tv-tile" disabled={opening !== null} onclick={() => watch(ch)}>
-                            <span class="tv-plate">
-                                {#if ch.logo}
-                                    <img
-                                        src={ch.logo.replace(/^http:/, 'https:')}
-                                        alt=""
-                                        loading="lazy"
-                                        referrerpolicy="no-referrer"
-                                    />
-                                {:else}
-                                    <span class="tv-mono">{ch.name.slice(0, 3)}</span>
-                                {/if}
-                                {#if opening === ch.id}<span class="tv-opening"><span class="tv-spin"></span></span
-                                    >{/if}
-                            </span>
-                            <span class="tv-name">{ch.name}</span>
-                        </button>
-                    {/each}
-                </div>
-            </div>
-        {/each}
-    </section>
-{/if}
-
-{#if stream}
-    <Player
-        src={stream.url}
-        title={stream.ch.name}
-        onBack={() => (stream = null)}
-        {onStreamError}
-        live
-        sourceName="iptv-org"
-    />
+{#if stream.current}
+    {#await loadPlayer() then { default: Player }}
+        <Player
+            src={stream.current.url}
+            title={stream.current.item.name}
+            onBack={stream.close}
+            onStreamError={stream.reopen}
+            live
+            sourceName={SOURCE_NAME}
+        />
+    {/await}
 {/if}
 
 <style>
-    .tv-filter {
-        display: flex;
-        flex-direction: column;
-        gap: 7px;
-        min-width: 0;
-        width: 100%;
+    section {
+        margin-bottom: 30px;
     }
-    .tv-row {
+    h2 {
         display: flex;
+        align-items: baseline;
         gap: 10px;
-        align-items: center;
-        flex-wrap: wrap;
+        margin: 6px 0 12px;
     }
-    .tv-chips {
-        display: flex;
-        gap: 6px;
-        flex-wrap: wrap;
-        align-items: center;
-        min-width: 0;
-    }
-    .tv-country {
-        font-family: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
-        font-weight: 700;
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-    }
-    .tv-country.is-pending {
-        opacity: 0.55;
-        gap: 6px;
-    }
-    .tv-search {
-        margin-left: auto;
-        width: 220px;
-        max-width: 100%;
-    }
-    @media (max-width: 640px) {
-        .tv-search {
-            margin-left: 0;
-            width: 100%;
-        }
-    }
-
-    .tv-note {
-        margin: 8px 0 14px;
-        font-size: 13px;
-        color: var(--pw-fg-dim);
-    }
-    .tv-note.is-err {
-        color: oklch(0.8 0.13 28);
-    }
-
-    .lv-head {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        margin: 14px 0 8px;
-    }
-    .lv-head-name {
-        font-family: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
-        font-size: 20px;
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
-        color: #f4f4f6;
-    }
-    .lv-head-n {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 11px;
-        color: var(--pw-fg-dim);
-    }
-    .lv-head-rule {
-        flex: 1;
-        height: 2px;
-        background: linear-gradient(90deg, rgba(226, 64, 44, 0.75), rgba(255, 255, 255, 0.05));
-    }
-
-    .tv-grid {
+    .channels {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-        gap: 10px;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+        gap: 8px;
     }
-    @media (max-width: 480px) {
-        .tv-grid {
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 8px;
-        }
-    }
-    .tv-tile {
+    .channels button {
         display: flex;
-        flex-direction: column;
-        gap: 6px;
-        padding: 0;
-        border: 0;
-        background: none;
-        cursor: pointer;
-        text-align: left;
+        align-items: center;
+        gap: 12px;
         min-width: 0;
-    }
-    .tv-tile:disabled {
-        cursor: progress;
-    }
-    .tv-plate {
-        position: relative;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        aspect-ratio: 16 / 9;
-        border-radius: 8px;
-        background: radial-gradient(120% 90% at 50% 0%, #2c2d34, #17181c);
-        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-        overflow: hidden;
-        outline: 2px solid transparent;
-        outline-offset: 2px;
+        padding: 8px 12px 8px 8px;
+        border: 0;
+        border-radius: 10px;
+        background: var(--pw-up);
+        color: inherit;
+        font: inherit;
+        font-size: 14.5px;
+        text-align: left;
+        cursor: pointer;
         transition:
-            outline-color 0.15s,
-            transform 0.15s;
+            background var(--pw-fast),
+            scale var(--pw-fast) var(--pw-ease);
     }
-    .tv-tile:hover .tv-plate,
-    .tv-tile:focus-visible .tv-plate {
-        outline-color: rgba(226, 64, 44, 0.85);
-        transform: translateY(-2px);
+    .channels button:hover {
+        background: var(--pw-up2);
     }
-    .tv-plate img {
-        max-width: 70%;
-        max-height: 58%;
-        object-fit: contain;
-        filter: drop-shadow(0 0 0.6px rgba(255, 255, 255, 0.7)) drop-shadow(0 0 5px rgba(255, 255, 255, 0.12));
+    .channels button:active {
+        scale: 0.98;
     }
-    .tv-mono {
-        font-family: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
-        font-size: 26px;
-        font-weight: 700;
-        text-transform: uppercase;
-        color: #c9cad2;
+    .channels button:focus-visible {
+        outline: 2px solid var(--pw-accent);
+        outline-offset: 2px;
     }
-    .tv-opening {
-        position: absolute;
-        inset: 0;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: rgba(10, 11, 14, 0.55);
+    .channels button:disabled:not(.opening) {
+        opacity: 0.5;
     }
-    .tv-name {
-        font-size: 12.5px;
-        color: #e9e9ee;
-        white-space: nowrap;
+    b {
+        flex: 1;
+        min-width: 0;
+        font-weight: 600;
+    }
+    .logo {
+        position: relative;
+        display: grid;
+        flex: none;
+        width: 60px;
+        height: 42px;
+        place-items: center;
         overflow: hidden;
-        text-overflow: ellipsis;
+        border-radius: 7px;
+        background: var(--pw-up2);
+        color: var(--pw-fg-faint);
     }
-    .tv-spin {
-        width: 12px;
-        height: 12px;
-        border-radius: 50%;
-        border: 2px solid rgba(255, 255, 255, 0.25);
-        border-top-color: #fff;
-        animation: tv-spin 0.8s linear infinite;
-        display: inline-block;
+    .logo img {
+        position: absolute;
+        z-index: 1;
+        width: 100%;
+        height: 100%;
+        padding: 6px;
+        background: var(--pw-up2);
+        inset: 0;
+        object-fit: contain;
     }
-    @keyframes tv-spin {
-        to {
-            transform: rotate(360deg);
+    .go {
+        color: var(--pw-accent);
+        opacity: 0;
+        transition: opacity var(--pw-fast);
+    }
+    button:hover .go,
+    .opening .go {
+        opacity: 1;
+    }
+    .opening .go {
+        animation: beat 0.9s ease-in-out infinite;
+    }
+    @keyframes beat {
+        50% {
+            opacity: 0.25;
         }
     }
 </style>

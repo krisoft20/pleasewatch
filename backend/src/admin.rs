@@ -1334,6 +1334,9 @@ async fn handle_metrics(
 
 #[derive(Debug, Serialize)]
 struct Insight {
+    /// Stable name of the finding. The app uses it to pick a translated text.
+    code: &'static str,
+    count: usize,
     severity: String,
     title: String,
     detail: String,
@@ -1355,6 +1358,8 @@ async fn handle_insights(
         .unwrap_or(0);
     if pending > 0 {
         out.push(Insight {
+            code: "pending",
+            count: pending,
             severity: "info".into(),
             title: format!(
                 "{pending} user{} waiting for approval",
@@ -1368,6 +1373,8 @@ async fn handle_insights(
 
     if state.tmdb_key().await.is_empty() {
         out.push(Insight {
+            code: "tmdb",
+            count: 0,
             severity: "warning".into(),
             title: "tmdb api key missing".into(),
             detail: "search and metadata are disabled until set.".into(),
@@ -1376,6 +1383,8 @@ async fn handle_insights(
 
     if state.jackett.lock().await.is_none() {
         out.push(Insight {
+            code: "jackett",
+            count: 0,
             severity: "warning".into(),
             title: "jackett not configured".into(),
             detail: "set the api key in settings to enable torrent search.".into(),
@@ -1383,6 +1392,8 @@ async fn handle_insights(
     }
     if state.qbit.lock().await.is_none() {
         out.push(Insight {
+            code: "qbit",
+            count: 0,
             severity: "warning".into(),
             title: "qbittorrent not configured".into(),
             detail: "downloads will fail until qbit is wired up in settings.".into(),
