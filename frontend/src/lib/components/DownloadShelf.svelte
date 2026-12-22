@@ -1,7 +1,7 @@
 <script lang="ts">
     import { untrack } from 'svelte';
     import { flip } from 'svelte/animate';
-    import { fly } from 'svelte/transition';
+    import { fly, slide } from 'svelte/transition';
     import { api, type User } from '#lib/api.ts';
     import { downloads, type TitleDownload } from '#lib/downloads.svelte.ts';
     import { episodeCode } from '#lib/episodeCode.ts';
@@ -75,7 +75,7 @@
 </script>
 
 {#if rows.length > 0}
-    <section in:fly={{ y: -MOTION.rise, duration: MOTION.medium }}>
+    <section transition:slide={{ duration: MOTION.medium }}>
         <h2 class="pw-h2">
             {t('dl.title')}
             {#if speed > 0}<small>{fmtSpeed(speed)}</small>{/if}

@@ -1,12 +1,13 @@
 <script lang="ts">
+    import { slide } from 'svelte/transition';
     import { api, type ContinueItem } from '#lib/api.ts';
     import { continueLines } from '#lib/continueText.ts';
+    import { continueWatching } from '#lib/continueWatching.svelte.ts';
     import { t } from '#lib/i18n.svelte.ts';
+    import { MOTION } from '#lib/motion.ts';
     import { percent, watchHref } from '#lib/resume.ts';
     import Icon from './Icon.svelte';
     import Scroller from './Scroller.svelte';
-
-    let { items = $bindable<ContinueItem[]>([]) }: { items: ContinueItem[] } = $props();
 
     const HOVER_MS = 200;
     /** Start of the file requested on hover, so playback begins sooner. */
@@ -24,27 +25,17 @@
         }, HOVER_MS);
     }
 
-    async function dismiss(item: ContinueItem) {
-        const before = items;
-        items = items.filter((other) => other.media_id !== item.media_id);
-        try {
-            await api.dismissContinue(item.media_id);
-        } catch {
-            items = before;
-        }
-    }
-
     function still(item: ContinueItem): string {
         if (item.position === 0 && item.episode_still_url) return item.episode_still_url;
         return api.thumbUrl(item.episode_id ?? item.media_id, item.position);
     }
 </script>
 
-{#if items.length > 0}
-    <section>
+{#if continueWatching.items.length > 0}
+    <section transition:slide={{ duration: MOTION.medium }}>
         <h2 class="pw-h2">{t('shelves.continue')}</h2>
         <Scroller class="cw-row">
-            {#each items as item (item.media_id)}
+            {#each continueWatching.items as item (item.media_id)}
                 {@const backup = item.episode_still_url ?? item.poster_url}
                 <div class="card">
                     <a
@@ -59,7 +50,7 @@
                                 decoding="async"
                                 onerror={(e) => ((e.currentTarget as HTMLElement).hidden = true)}
                             />
-                            <span class="play"><Icon name="play" class="w-4 h-4" /></span>
+                            <span class="play"><Icon name="play" class="w-2.5 h-2.5" /></span>
                             {#if item.position > 0}
                                 <span class="pw-progress"
                                     ><i style:width="{percent(item.position, item.duration)}%"></i></span
@@ -73,7 +64,11 @@
                             {/each}
                         </span>
                     </a>
-                    <button onclick={() => dismiss(item)} aria-label={t('cw.dismiss')} title={t('cw.dismiss')}>
+                    <button
+                        onclick={() => continueWatching.dismiss(item.media_id)}
+                        aria-label={t('cw.dismiss')}
+                        title={t('cw.dismiss')}
+                    >
                         <Icon name="close" class="w-3 h-3" strokeWidth={2.4} />
                     </button>
                 </div>
@@ -134,26 +129,19 @@
         height: 100%;
         object-fit: cover;
     }
-    /* A small sign in the corner, so the picture stays clear. On hover it grows in the middle. */
+    /* A small sign in the corner, so the picture stays clear. Only the colour changes on hover. */
     .play {
-        --size: 36px;
-        --left: 6px;
-        --bottom: 9px;
         position: absolute;
-        bottom: var(--bottom);
-        left: var(--left);
+        bottom: 9px;
+        left: 6px;
         display: grid;
-        width: var(--size);
-        height: var(--size);
+        width: 22px;
+        height: 22px;
         place-items: center;
         border-radius: 50%;
         background: rgb(17 18 20 / 0.6);
         color: #fff;
-        scale: 0.6;
-        transform-origin: 0 100%;
         transition:
-            translate var(--pw-medium) var(--pw-ease),
-            scale var(--pw-medium) var(--pw-ease),
             background var(--pw-fast),
             color var(--pw-fast);
     }
@@ -161,9 +149,6 @@
     a:focus-visible .play {
         background: var(--pw-accent);
         color: var(--pw-on-accent);
-        scale: 1;
-        translate: calc((var(--still-w) - var(--size)) / 2 - var(--left))
-            calc(var(--bottom) - (var(--still-h) - var(--size)) / 2);
     }
     .text {
         min-width: 0;

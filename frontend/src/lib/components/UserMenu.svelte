@@ -1,5 +1,4 @@
 <script lang="ts">
-    import { goto } from '$app/navigation';
     import { api, type User } from '#lib/api.ts';
     import { i18n, t, LANGS } from '#lib/i18n.svelte.ts';
     import Flag from '#lib/components/Flag.svelte';
@@ -13,7 +12,8 @@
         try {
             await api.logout();
         } catch {}
-        goto('/login', { replace: true });
+        // A full load, so nothing from this account stays in memory for the next one
+        location.replace('/login');
     }
 
     function setLanguage(code: (typeof LANGS)[number]['code']) {

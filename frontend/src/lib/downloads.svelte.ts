@@ -42,6 +42,10 @@ const NO_SOURCE = new Set(['stalledDL', 'metaDL', 'forcedMetaDL']);
 const WAITING = 'queuedDL';
 /** Time after a reorder in which older positions from the server are ignored. */
 const ORDER_HOLD_MS = 4000;
+/** Longest wait for the first message. Without any downloads the server sends none. */
+const SETTLE_MS = 900;
+/** After a longer break the last known list is too old to show. */
+const KEEP_MS = 5 * 60_000;
 
 export function isRunning(status: string): boolean {
     return RUNNING.has(status);
@@ -91,11 +95,15 @@ class Downloads {
     byTitle = $derived(inOrder(group(this.#running.values()), this.#wanted));
     /** Grows by one each time a download ends, so lists know when to load again. */
     ended = $state(0);
+    /** False while the first message is on its way, so a page can wait and draw everything at once. */
+    loaded = $state(false);
 
     #listeners = new Set<Listener>();
     #socket: WebSocket | null = null;
     #retry: ReturnType<typeof setTimeout> | undefined;
     #hold: ReturnType<typeof setTimeout> | undefined;
+    #settle: ReturnType<typeof setTimeout> | undefined;
+    #closedAt = 0;
 
     get list(): DownloadUpdate[] {
         return [...this.#running.values()];
@@ -104,11 +112,19 @@ class Downloads {
     /** Opens the connection and returns a function that ends this use of it. */
     listen(listener: Listener = () => {}): () => void {
         this.#listeners.add(listener);
-        untrack(() => this.#connect());
+        untrack(() => {
+            if (!this.#socket && this.#closedAt && Date.now() - this.#closedAt > KEEP_MS) this.#forgetAll();
+            this.#connect();
+        });
         return () => {
             this.#listeners.delete(listener);
             if (this.#listeners.size === 0) this.#close();
         };
+    }
+
+    #forgetAll() {
+        this.#running = new Map();
+        this.loaded = false;
     }
 
     forget(downloadId: string) {
@@ -135,14 +151,16 @@ class Downloads {
     #connect() {
         if (this.#socket) return;
         clearTimeout(this.#retry);
+        this.#settle ??= setTimeout(() => (this.loaded = true), SETTLE_MS);
         const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const socket = new WebSocket(`${scheme}//${location.host}${FEED_PATH}`);
         this.#socket = socket;
-        /** The first message lists everything, so older entries are dropped. */
-        socket.onopen = () => (this.#running = new Map());
+        let first = true;
         socket.onmessage = (event) => {
             try {
-                this.#apply(JSON.parse(event.data));
+                const updates: DownloadUpdate[] = JSON.parse(event.data);
+                this.#apply(first ? this.#withGone(updates) : updates);
+                first = false;
             } catch (e) {
                 console.error('[downloads] bad message', e);
             }
@@ -156,10 +174,19 @@ class Downloads {
 
     #close() {
         clearTimeout(this.#retry);
+        clearTimeout(this.#settle);
+        this.#settle = undefined;
+        this.#closedAt = Date.now();
         const socket = this.#socket;
         this.#socket = null;
         socket?.close();
-        this.#running = new Map();
+    }
+
+    /** The first message lists everything, so entries missing from it ended during the break. */
+    #withGone(updates: DownloadUpdate[]): DownloadUpdate[] {
+        const listed = new Set(updates.map((update) => update.download_id));
+        const gone = this.list.filter((update) => !listed.has(update.download_id));
+        return [...updates, ...gone.map((update) => ({ ...update, status: 'gone' }))];
     }
 
     #apply(updates: DownloadUpdate[]) {
@@ -170,6 +197,7 @@ class Downloads {
             else if (next.delete(update.download_id)) ended++;
         }
         this.#running = next;
+        this.loaded = true;
         this.ended += ended;
         for (const listener of this.#listeners) listener(updates);
     }

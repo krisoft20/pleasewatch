@@ -3,9 +3,10 @@
     import { fade } from 'svelte/transition';
     import { goto, afterNavigate } from '$app/navigation';
     import { page } from '$app/state';
-    import { api, type ContinueItem, type Media, type User } from '#lib/api.ts';
+    import { api, type Media, type User } from '#lib/api.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { category } from '#lib/category.svelte.ts';
+    import { CONTINUE_MAX_AGE_MS, continueWatching } from '#lib/continueWatching.svelte.ts';
     import { downloads } from '#lib/downloads.svelte.ts';
     import { library, LIBRARY_MAX_AGE_MS } from '#lib/library.svelte.ts';
     import { titleHref } from '#lib/mediaKind.ts';
@@ -27,14 +28,12 @@
     import CollectionHome from '#lib/components/collection/CollectionHome.svelte';
 
     let user = $state<User | null>(null);
-    /** Time after which this list is loaded again when the window gets focus. */
-    const CONTINUE_MAX_AGE_MS = 15_000;
-
-    let continueItems = $state<ContinueItem[]>([]);
     let progress = $state<Record<string, number>>({});
 
     const cat = $derived(category.current);
     const tab = $derived(currentTab(cat, page.url));
+    /** Everything above the covers is drawn at once, so nothing pushes the page down later. */
+    const ready = $derived(library.loaded && continueWatching.loaded && downloads.loaded);
 
     onMount(async () => {
         try {
@@ -43,6 +42,9 @@
             goto('/login', { replace: true });
             return;
         }
+        library.refresh(LIBRARY_MAX_AGE_MS);
+        continueWatching.refresh();
+        loadProgress();
         if (user.role === 'admin') {
             try {
                 const s = await api.getSettings();
@@ -52,14 +54,6 @@
                 }
             } catch {}
         }
-        const cwP = api.continueWatching().catch(() => [] as ContinueItem[]);
-        loadProgress();
-        library.refresh(LIBRARY_MAX_AGE_MS);
-
-        cwP.then((cw) => {
-            continueItems = cw;
-            lastContinueSync = Date.now();
-        });
     });
 
     async function loadProgress() {
@@ -68,7 +62,7 @@
     }
 
     function reloadAll() {
-        return Promise.all([refreshContinue(true), loadProgress()]);
+        return Promise.all([continueWatching.refresh(), loadProgress()]);
     }
 
     $effect(() => refresher.onRefresh(reloadAll));
@@ -78,26 +72,10 @@
         if (downloads.ended > 0) untrack(() => library.refresh());
     });
 
-    let lastContinueSync = 0;
-    let continueRefreshing = false;
-
-    async function refreshContinue(force = false) {
-        if (continueRefreshing) return;
-        if (!force && Date.now() - lastContinueSync < CONTINUE_MAX_AGE_MS) return;
-        continueRefreshing = true;
-        try {
-            continueItems = await api.continueWatching();
-            lastContinueSync = Date.now();
-        } catch {
-        } finally {
-            continueRefreshing = false;
-        }
-    }
-
     onMount(() => {
         const onVis = () => {
             if (document.visibilityState !== 'visible') return;
-            refreshContinue();
+            continueWatching.refresh(CONTINUE_MAX_AGE_MS);
             if (category.current === 'video') library.refresh(LIBRARY_MAX_AGE_MS);
         };
         document.addEventListener('visibilitychange', onVis);
@@ -112,7 +90,7 @@
         const toPath = to?.url?.pathname;
         const fromPath = from?.url?.pathname;
         if (toPath !== '/' || !fromPath || fromPath === toPath) return;
-        refreshContinue(true);
+        continueWatching.refresh();
         if (category.current === 'video') library.refresh();
     });
 
@@ -151,25 +129,25 @@
                 {:else if cat === 'manga'}
                     <MangaHome {user} {tab} />
                 {:else if tab === 'library'}
-                    {#if !library.loaded}
+                    {#if !ready}
                         <EmptyState loading />
                     {:else if library.items.length === 0}
                         <EmptyState icon="film" title={t('lib.empty.title')} body={t('lib.empty.body')} />
                     {:else}
                         <LibraryBrowser
                             {progress}
-                            startWith={continueItems[0]?.media_id}
+                            startWith={continueWatching.items[0]?.media_id}
                             {onRemove}
                             onWatched={reloadAll}
                         >
                             <DownloadShelf {user} />
-                            <ContinueShelf bind:items={continueItems} />
+                            <ContinueShelf />
                         </LibraryBrowser>
                     {/if}
                 {:else if tab === 'personal'}
-                    {#key refresher.count}<CollectionHome positions={continueItems} />{/key}
+                    {#key refresher.count}<CollectionHome positions={continueWatching.items} />{/key}
                 {:else if tab === 'discover'}
-                    {#key refresher.count}<DiscoverHome recent={continueItems} />{/key}
+                    {#key refresher.count}<DiscoverHome recent={continueWatching.items} />{/key}
                 {/if}
             </div>
         {/key}
