@@ -423,7 +423,7 @@ fn is_browser_safe_audio(codec: &str) -> bool {
 }
 
 fn is_browser_safe_video(codec: &str) -> bool {
-    matches!(codec, "h264" | "hevc" | "h265")
+    matches!(codec, "h264" | "hevc" | "h265" | "av1")
 }
 
 pub fn extract_all_subtitles(
@@ -1150,6 +1150,16 @@ mod job_limit_tests {
             let mut c = Command::new("sh");
             c.args(["-c", &format!("sleep {secs} & wait")]);
             c
+        }
+    }
+
+    #[test]
+    fn av1_is_copied_and_old_codecs_are_not() {
+        for codec in ["h264", "hevc", "av1"] {
+            assert!(is_browser_safe_video(codec), "{codec}");
+        }
+        for codec in ["mpeg2video", "mpeg4", "vc1", ""] {
+            assert!(!is_browser_safe_video(codec), "{codec}");
         }
     }
 

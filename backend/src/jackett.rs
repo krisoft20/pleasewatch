@@ -683,6 +683,8 @@ pub fn episode_match(title: &str, episode: i32) -> bool {
         || t.contains(&format!(" - {episode} "))
 }
 
+pub const CODEC_AV1: &str = "AV1";
+
 pub fn torrent_attrs(t: &crate::models::TorrentOption) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !t.provider.is_empty() {
@@ -816,7 +818,7 @@ pub(crate) fn parse_title_metadata(title: &str) -> TitleMeta {
     } else if t.contains("x264") || t.contains("h.264") || t.contains("h264") || t.contains("avc") {
         Some("x264".into())
     } else if t.contains("av1") {
-        Some("AV1".into())
+        Some(CODEC_AV1.into())
     } else {
         None
     };

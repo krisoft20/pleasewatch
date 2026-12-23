@@ -410,28 +410,45 @@ async fn handle_search(
     }
 
     for it in items.iter_mut() {
-        let attrs = crate::jackett::torrent_attrs(it);
-        let mut score = 0.0;
-        for (k, v) in attrs {
-            if let Some(w) = pref_map.get(&(k, v)) {
-                score += w;
-            }
-        }
-        it.pref_score = if it.seeds >= 2 { score } else { 0.0 };
+        it.pref_score = pref_score(it, &pref_map);
     }
 
-    items.sort_by(|a, b| {
-        let am = a.pref_score > 0.0;
-        let bm = b.pref_score > 0.0;
-        match (am, bm) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => b.seeds.cmp(&a.seeds),
-        }
-    });
+    items.sort_by(by_preference);
     items.truncate(120);
 
     Json(items).into_response()
+}
+
+/// Codecs without playback on every device, older Apple ones for example.
+const LAST_RESORT_CODECS: &[&str] = &[crate::jackett::CODEC_AV1];
+const LAST_RESORT_SCORE: f64 = -1.0;
+const MIN_PREFERRED_SEEDS: i32 = 2;
+
+fn pref_score(
+    release: &TorrentOption,
+    prefs: &std::collections::HashMap<(String, String), f64>,
+) -> f64 {
+    let codec = release.video_codec.as_deref().unwrap_or_default();
+    if LAST_RESORT_CODECS.contains(&codec) {
+        return LAST_RESORT_SCORE;
+    }
+    if release.seeds < MIN_PREFERRED_SEEDS {
+        return 0.0;
+    }
+    crate::jackett::torrent_attrs(release)
+        .iter()
+        .filter_map(|attr| prefs.get(attr))
+        .sum()
+}
+
+/// Releases like the earlier downloads first, last resort codecs at the end.
+fn by_preference(a: &TorrentOption, b: &TorrentOption) -> std::cmp::Ordering {
+    let place = |t: &TorrentOption| match t.pref_score {
+        s if s > 0.0 => 0,
+        s if s < 0.0 => 2,
+        _ => 1,
+    };
+    place(a).cmp(&place(b)).then(b.seeds.cmp(&a.seeds))
 }
 
 fn fits_marker(
@@ -2595,7 +2612,51 @@ fn spawn_audio_pregen(dest: String, download: Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fits_marker, flatten_vtt_cues, image_tracks_to_read, split_dialog};
+    use super::{
+        by_preference, fits_marker, flatten_vtt_cues, image_tracks_to_read, pref_score,
+        split_dialog, TorrentOption,
+    };
+
+    fn release(title: &str, seeds: i32) -> TorrentOption {
+        let meta = crate::jackett::parse_title_metadata(title);
+        TorrentOption {
+            provider: String::new(),
+            provider_id: String::new(),
+            title: title.into(),
+            magnet: String::new(),
+            quality: crate::jackett::extract_quality(title),
+            size: 0,
+            seeds,
+            peers: 0,
+            audio: meta.audio,
+            video_codec: meta.video_codec,
+            subtitle_info: None,
+            release_group: None,
+            tags: meta.tags,
+            pref_score: 0.0,
+            aggregator: String::new(),
+        }
+    }
+
+    #[test]
+    fn av1_is_offered_last() {
+        let prefs = std::collections::HashMap::from([
+            (("codec".to_string(), "av1".to_string()), 9.0),
+            (("codec".to_string(), "x264".to_string()), 1.0),
+        ]);
+        let mut found = [
+            release("Heweliusz S01 1080p NF WEB DL Multi AAC5 1 AV1 HdHub", 500),
+            release("Heweliusz S01 1080p WEB", 1),
+            release("Heweliusz S01E01 1080p WEB h264-EDITH", 3),
+        ];
+        for r in &mut found {
+            r.pref_score = pref_score(r, &prefs);
+        }
+        found.sort_by(by_preference);
+        let seeds: Vec<i32> = found.iter().map(|r| r.seeds).collect();
+        assert_eq!(seeds, vec![3, 1, 500]);
+        assert!(found[2].pref_score < 0.0);
+    }
 
     fn track(index: u32, language: &str, codec: &str) -> crate::ffmpeg::SubtitleTrack {
         crate::ffmpeg::SubtitleTrack {
