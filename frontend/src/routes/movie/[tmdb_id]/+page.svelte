@@ -24,7 +24,7 @@
     import ShareButton from '#lib/components/ShareButton.svelte';
     import Icon from '#lib/components/Icon.svelte';
     import TitleHero from '#lib/components/TitleHero.svelte';
-    import { downloads, type DownloadUpdate } from '#lib/downloads.svelte.ts';
+    import { downloads, percentOf, phaseOf, type DownloadUpdate } from '#lib/downloads.svelte.ts';
     import { fmtDuration } from '#lib/duration.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { titleFacts, titlePages } from '#lib/titlePages.ts';
@@ -287,7 +287,12 @@
     const addedByMe = $derived(!!media && !!user && media.added_by === user.id);
     const canManage = $derived(isAdmin || addedByMe);
     const inLibrary = $derived(!!media);
-    const dlPercent = $derived(Math.round((activeDl?.progress ?? 0) * 100));
+    const dlPercent = $derived(activeDl ? percentOf([activeDl]) : 0);
+    const dlPhase = $derived(activeDl && phaseOf([activeDl]));
+    /** Set once the file is downloaded. */
+    const dlAfter = $derived(
+        dlPhase === 'waiting' ? t('dl.waiting') : dlPhase === 'processing' ? t('dl.processing') : ''
+    );
     const title = $derived(detail?.title ?? media?.title ?? 'movie');
     const year = $derived(detail?.year ?? (media?.year ? String(media.year) : null));
     const poster = $derived(detail?.poster_url ?? media?.poster_url ?? null);
@@ -334,9 +339,11 @@
                         <span class="pw-btn pw-v1-btn-dl">
                             <span class="pw-v1-btn-dl-bar" style:width="{dlPercent}%"></span>
                             <span class="pw-v1-btn-dl-text">
-                                {activeDl.progress >= 1 || activeDl.status === 'processing'
-                                    ? t('dl.processing')
-                                    : t('media.downloading', { n: dlPercent })}
+                                {#if dlPhase === 'waiting'}
+                                    {dlAfter}
+                                {:else}
+                                    {t(dlAfter ? 'media.processing' : 'media.downloading', { n: dlPercent })}
+                                {/if}
                             </span>
                         </span>
                         {#if canManage}
@@ -403,7 +410,7 @@
                     <div class="pw-dl-strip">
                         <div class="pw-dl-strip-head">
                             <span class="pw-dl-strip-title">{activeDl.title ?? title}</span>
-                            <span class="pw-dl-strip-stats">{transferStats(activeDl)}</span>
+                            <span class="pw-dl-strip-stats">{dlAfter || transferStats(activeDl)}</span>
                             <span class="pw-dl-strip-pct">{dlPercent}%</span>
                         </div>
                         <div class="pw-dl-strip-bar">

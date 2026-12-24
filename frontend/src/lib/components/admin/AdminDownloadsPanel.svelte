@@ -7,7 +7,7 @@
     import EmptyState from '#lib/components/EmptyState.svelte';
     import Icon from '#lib/components/Icon.svelte';
     import Meter from '#lib/components/Meter.svelte';
-    import { downloads, isRunning, phaseOf } from '#lib/downloads.svelte.ts';
+    import { downloads, isRunning, percentOf, phaseOf } from '#lib/downloads.svelte.ts';
     import { fmtAgo } from '#lib/format.ts';
     import { plural, t } from '#lib/i18n.svelte.ts';
     import { MOTION } from '#lib/motion.ts';
@@ -117,14 +117,15 @@
     <ul class="pw-rows">
         {#each shown as item (item.id)}
             {@const kind = groupOf(item)}
-            {@const share = now.get(item.id)?.progress ?? item.progress}
+            {@const update = now.get(item.id)}
+            {@const percent = update ? percentOf([update]) : Math.round(item.progress * 100)}
             <li animate:flip={{ duration: MOTION.medium }}>
                 <span class="text">
                     <b class="pw-cut" title={item.title}>{item.title ?? item.id}</b>
                     <small>{fmtAgo(item.created_at)}</small>
-                    {#if kind === 'running'}<Meter {share} label={item.title ?? item.id} />{/if}
+                    {#if kind === 'running'}<Meter share={percent / 100} label={item.title ?? item.id} />{/if}
                 </span>
-                {#if kind === 'running'}<span class="pct">{Math.round(share * 100)}%</span>{/if}
+                {#if kind === 'running'}<span class="pct">{percent}%</span>{/if}
                 <span class="pw-state" class:is-ok={kind === 'complete'} class:is-bad={kind === 'failed'}>
                     {stateOf(item)}
                 </span>

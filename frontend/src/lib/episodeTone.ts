@@ -1,7 +1,8 @@
 import type { IconName } from '#lib/components/Icon.svelte';
 
 /** What is on disk. */
-export type EpisodeState = 'ready' | 'processing' | 'downloading' | 'missing';
+export type EpisodeState = 'ready' | 'processing' | 'waiting' | 'downloading' | 'missing';
+const LOADING = new Set<EpisodeState>(['downloading', 'waiting', 'processing']);
 /** What a viewer can do with an episode. */
 export type EpisodeTone = 'watched' | 'ready' | 'loading' | 'missing' | 'soon';
 
@@ -15,7 +16,7 @@ export const TONES: Record<EpisodeTone, { color: string; icon: IconName | null }
 };
 
 export function episodeTone(status: EpisodeState, completed: boolean, unaired: boolean): EpisodeTone {
-    if (status === 'downloading' || status === 'processing') return 'loading';
+    if (LOADING.has(status)) return 'loading';
     if (completed) return 'watched';
     if (status === 'ready') return 'ready';
     return unaired ? 'soon' : 'missing';

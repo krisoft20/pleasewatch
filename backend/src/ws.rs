@@ -10,7 +10,7 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +97,9 @@ struct DownloadUpdate {
     media_id: String,
     status: String,
     progress: f64,
+    /// Share of the work on the files done, 0 to 1. Missing until it starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    processed: Option<f64>,
     state: Option<String>,
     title: Option<String>,
     episodes: Vec<EpisodeFileProgress>,
@@ -115,6 +118,8 @@ struct EpisodeFileProgress {
     season: i32,
     episode: i32,
     progress: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    processed: Option<f64>,
     wanted: bool,
     name: String,
 }
@@ -160,7 +165,7 @@ async fn pump(mut socket: WebSocket, state: Arc<AppState>) {
         let updates = collect(&state).await;
 
         let mut diff: Vec<DownloadUpdate> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for u in &updates {
             seen.insert(u.download_id.clone());
             if first {
@@ -200,6 +205,17 @@ async fn pump(mut socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
+/// Season and episode of every episode of a title that can be watched.
+async fn ready_episodes(state: &Arc<AppState>, media_id: &str) -> HashSet<(i32, i32)> {
+    let db = state.db.lock().await;
+    db.list_episodes_for_media(media_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.status == "ready" && e.file_path.is_some())
+        .map(|e| (e.season, e.episode))
+        .collect()
+}
+
 async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
     let downloads = {
         let db = state.db.lock().await;
@@ -216,6 +232,7 @@ async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
         let mut seeds: Option<i64> = None;
         let mut peers: Option<i64> = None;
         let mut dlspeed: Option<i64> = None;
+        let landing = crate::landing::shares(&d.id);
 
         if let (Some(q), Some(hash)) = (qbit.as_ref(), d.qbit_hash.as_deref()) {
             if let Ok(Some(t)) = q.get(hash).await {
@@ -234,11 +251,13 @@ async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
                             season: ep.season,
                             episode: ep.episode,
                             progress,
+                            processed: landing.get(&Some((ep.season, ep.episode))).copied(),
                             wanted: true,
                             name: d.title.clone().unwrap_or_default(),
                         });
                     }
                 } else if let Ok(files) = q.files(hash).await {
+                    let ready = ready_episodes(state, &d.media_id).await;
                     for f in files {
                         let Some((season, episode)) =
                             crate::downloads::pack_episode_from_name(&f.name)
@@ -249,6 +268,11 @@ async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
                             season,
                             episode,
                             progress: f.progress,
+                            processed: if ready.contains(&(season, episode)) {
+                                Some(1.0)
+                            } else {
+                                landing.get(&Some((season, episode))).copied()
+                            },
                             wanted: f.priority != 0,
                             name: f.name,
                         });
@@ -257,11 +281,19 @@ async fn collect(state: &Arc<AppState>) -> Vec<DownloadUpdate> {
             }
         }
 
+        let processed = if episodes.is_empty() {
+            landing.get(&None).copied()
+        } else {
+            let wanted = episodes.iter().filter(|e| e.wanted);
+            crate::landing::overall(&wanted.map(|e| e.processed).collect::<Vec<_>>())
+        };
+
         out.push(DownloadUpdate {
             download_id: d.id,
             media_id: d.media_id,
             status: d.status,
             progress,
+            processed,
             state: state_str,
             title: d.title,
             episodes,

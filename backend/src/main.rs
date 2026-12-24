@@ -18,6 +18,7 @@ mod ffmpeg;
 mod intro;
 mod jackett;
 mod jackett_proxy;
+mod landing;
 mod lang;
 mod learn;
 mod live;

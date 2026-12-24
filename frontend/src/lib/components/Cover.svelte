@@ -47,7 +47,7 @@
         {/key}
     {/if}
     {#if download}
-        <span class="dl"><ProgressRing percent={download.percent} busy={download.phase === 'processing'} /></span>
+        <span class="dl"><ProgressRing percent={download.percent} busy={download.phase === 'waiting'} /></span>
     {/if}
     {#if badge}<span class="badge">{badge}</span>{/if}
     {#if done}<span class="pw-plat"><Icon name="check-alt" class="w-3 h-3" strokeWidth={3.4} /></span>{/if}

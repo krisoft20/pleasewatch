@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
@@ -22,6 +23,12 @@ const JOB_LIMITS: &[(&str, Duration)] = &[
 ];
 /// How often a limited job is checked for having finished.
 const JOB_LIMIT_POLL: Duration = Duration::from_millis(500);
+
+/// Makes ffmpeg write its position to stdout as `key=value` lines.
+const POSITION_ARGS: [&str; 3] = ["-progress", "pipe:1", "-nostats"];
+const POSITION_KEY: &str = "out_time_us=";
+/// The most reported before ffmpeg has ended: `+faststart` moves the whole file once more.
+const RUNNING_SHARE_MAX: f64 = 0.99;
 
 static FFMPEG_FREE: Mutex<u32> = Mutex::new(0);
 static FFMPEG_CV: Condvar = Condvar::new();
@@ -130,10 +137,42 @@ fn job_limit(cmd: &Command) -> Option<Duration> {
         .map(|(_, limit)| *limit)
 }
 
+/// Reads a pipe to its end in the background, so a full pipe cannot stall the program.
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+fn drained(pipe: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    pipe.and_then(|p| p.join().ok()).unwrap_or_default()
+}
+
+/// Like Command::output, but hands over each line of stdout as it comes instead of keeping it.
+fn output_by_line(cmd: &mut Command, on_line: &mut dyn FnMut(&str)) -> std::io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().map(drain);
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            on_line(&line);
+        }
+    }
+    Ok(Output {
+        status: child.wait()?,
+        stdout: Vec::new(),
+        stderr: drained(stderr),
+    })
+}
+
 /// Like Command::output, but kills the program and everything it started once
 /// it runs past `limit`.
 fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    use std::io::Read;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -143,28 +182,8 @@ fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    // read both pipes while the program runs, so a full pipe cannot stall it
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let stdout = drain(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
     let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -177,7 +196,7 @@ fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> 
             }
             let _ = child.kill();
             let _ = child.wait();
-            let _ = (stdout.join(), stderr.join());
+            let _ = (drained(stdout), drained(stderr));
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("stopped after its {}s limit", limit.as_secs()),
@@ -187,12 +206,45 @@ fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> 
     };
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: drained(stdout),
+        stderr: drained(stderr),
     })
 }
 
-pub fn throttled_tracked(mut cmd: Command, info: Option<(&str, &str)>) -> std::io::Result<Output> {
+pub fn throttled_tracked(cmd: Command, info: Option<(&str, &str)>) -> std::io::Result<Output> {
+    throttled_by_line(cmd, info, None)
+}
+
+/// Runs ffmpeg on `source` and reports the share of its `duration_secs` already done.
+/// `cmd` has to contain POSITION_ARGS.
+fn throttled_shared(
+    cmd: Command,
+    operation: &str,
+    source: &Path,
+    duration_secs: i64,
+    on_share: &mut dyn FnMut(f64),
+) -> std::io::Result<Output> {
+    let mut on_line = |line: &str| {
+        if let Some(share) = share_done(line, duration_secs) {
+            on_share(share);
+        }
+    };
+    let source = source.display().to_string();
+    throttled_by_line(cmd, Some((operation, &source)), Some(&mut on_line))
+}
+
+/// Share from one line written with POSITION_ARGS. None for other lines, for a position
+/// not known yet and for a video of unknown length.
+fn share_done(line: &str, duration_secs: i64) -> Option<f64> {
+    let micros: f64 = line.strip_prefix(POSITION_KEY)?.trim().parse().ok()?;
+    (duration_secs > 0).then(|| (micros / 1e6 / duration_secs as f64).clamp(0.0, RUNNING_SHARE_MAX))
+}
+
+fn throttled_by_line(
+    mut cmd: Command,
+    info: Option<(&str, &str)>,
+    mut on_line: Option<&mut dyn FnMut(&str)>,
+) -> std::io::Result<Output> {
     ffmpeg_slots();
     let limit = job_limit(&cmd);
     #[cfg(unix)]
@@ -242,9 +294,10 @@ pub fn throttled_tracked(mut cmd: Command, info: Option<(&str, &str)>) -> std::i
         if let Some(ref id) = job_id_ref {
             update_job_state(id, "running");
         }
-        let out = match limit {
-            Some(limit) => output_within(&mut cmd, limit),
-            None => cmd.output(),
+        let out = match (limit, on_line.take()) {
+            (Some(limit), _) => output_within(&mut cmd, limit),
+            (None, Some(on_line)) => output_by_line(&mut cmd, on_line),
+            (None, None) => cmd.output(),
         };
         if let Err(e) = &out {
             if e.kind() == std::io::ErrorKind::TimedOut {
@@ -471,7 +524,12 @@ pub fn extract_all_subtitles(
         .collect()
 }
 
-pub fn remux_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
+/// `on_share` gets the share done, 0 to 1.
+pub fn remux_to_mp4(
+    input: &Path,
+    output: &Path,
+    on_share: &mut dyn FnMut(f64),
+) -> Result<(), String> {
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -488,11 +546,13 @@ pub fn remux_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
 
     if !is_browser_safe_video(&vcodec) {
         crate::pe!("[ffmpeg] video '{vcodec}' not browser-safe, going full transcode");
-        return transcode_to_mp4(input, output);
+        return transcode_to_mp4(input, output, on_share);
     }
 
     let threads = smart_threads().to_string();
+    let duration_secs = probe.as_ref().map_or(0, |p| p.duration_secs);
     let mut cmd = Command::new("ffmpeg");
+    cmd.args(POSITION_ARGS);
     cmd.args([
         "-y",
         "-threads",
@@ -529,8 +589,8 @@ pub fn remux_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
     ])
     .arg(output);
 
-    let source = input.display().to_string();
-    let out = throttled_tracked(cmd, Some(("remux", &source))).map_err(|e| e.to_string())?;
+    let out = throttled_shared(cmd, "remux", input, duration_secs, on_share)
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         return Ok(());
     }
@@ -540,12 +600,16 @@ pub fn remux_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
         || stderr.contains("muxer does not support")
     {
         crate::pe!("[ffmpeg] copy failed, falling back to transcode");
-        return transcode_to_mp4(input, output);
+        return transcode_to_mp4(input, output, on_share);
     }
     Err(format!("remux failed: {stderr}"))
 }
 
-pub fn transcode_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
+fn transcode_to_mp4(
+    input: &Path,
+    output: &Path,
+    on_share: &mut dyn FnMut(f64),
+) -> Result<(), String> {
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -555,8 +619,10 @@ pub fn transcode_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
         "[ffmpeg] transcode with -threads {threads} (load_avg_1m={:.2})",
         load_avg_1m()
     );
+    let duration_secs = probe.as_ref().map_or(0, |p| p.duration_secs);
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-threads", &threads, "-i"])
+    cmd.args(POSITION_ARGS)
+        .args(["-y", "-threads", &threads, "-i"])
         .arg(input)
         .args([
             "-map",
@@ -583,8 +649,8 @@ pub fn transcode_to_mp4(input: &Path, output: &Path) -> Result<(), String> {
         ]);
     add_audio_metadata(&mut cmd, probe.as_ref());
     cmd.arg(output);
-    let source = input.display().to_string();
-    let out = throttled_tracked(cmd, Some(("transcode", &source))).map_err(|e| e.to_string())?;
+    let out = throttled_shared(cmd, "transcode", input, duration_secs, on_share)
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -1196,5 +1262,67 @@ mod job_limit_tests {
         assert!(job_limit(&Command::new(PGSRIP_BIN)).is_some());
         assert!(job_limit(&Command::new("/usr/local/bin/alass")).is_some());
         assert!(job_limit(&Command::new("ffmpeg")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn share_comes_from_the_position_line() {
+        assert_eq!(share_done("out_time_us=30000000", 120), Some(0.25));
+        assert_eq!(share_done("out_time_us=-40000", 120), Some(0.0));
+        assert_eq!(
+            share_done("out_time_us=130000000", 120),
+            Some(RUNNING_SHARE_MAX)
+        );
+        assert_eq!(share_done("out_time_us=N/A", 120), None);
+        assert_eq!(share_done("out_time_us=30000000", 0), None);
+        assert_eq!(share_done("speed=1.2x", 120), None);
+    }
+
+    /// Needs ffmpeg. An old codec, so the whole video is encoded again.
+    #[test]
+    #[ignore]
+    fn conversion_reports_growing_shares() {
+        let dir = std::env::temp_dir().join(format!("pw-share-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dest) = (dir.join("old.mkv"), dir.join("new.mp4"));
+        let made = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1280x720:r=25:d=60",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=60",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "ac3",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut shares = Vec::new();
+        let done = remux_to_mp4(&src, &dest, &mut |share| shares.push(share));
+        let probe = probe_media(&dest);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        done.unwrap();
+        println!("{shares:.2?}");
+        assert_eq!(probe.unwrap().video_codec.as_deref(), Some("h264"));
+        assert!(shares.len() > 2, "{shares:?}");
+        assert!(shares.is_sorted(), "{shares:?}");
+        assert_eq!(shares.last(), Some(&RUNNING_SHARE_MAX));
     }
 }

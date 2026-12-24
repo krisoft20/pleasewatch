@@ -1,7 +1,15 @@
 import { untrack } from 'svelte';
 import { api } from '#lib/api.ts';
 
-export type DownloadEpisode = { season: number; episode: number; progress: number; wanted: boolean; name: string };
+export type DownloadEpisode = {
+    season: number;
+    episode: number;
+    progress: number;
+    /** Share of the work on the file done, 0 to 1. Missing until it starts. */
+    processed?: number;
+    wanted: boolean;
+    name: string;
+};
 
 export type DownloadUpdate = {
     download_id: string;
@@ -9,6 +17,8 @@ export type DownloadUpdate = {
     status: string;
     /** 0 to 1. */
     progress: number;
+    /** Share of the work on the downloaded files done, 0 to 1. Missing until it starts. */
+    processed?: number;
     /** State name from qBittorrent. */
     state: string | null;
     title: string | null;
@@ -20,7 +30,7 @@ export type DownloadUpdate = {
     queue?: number;
 };
 
-export type DownloadPhase = 'queued' | 'searching' | 'downloading' | 'processing';
+export type DownloadPhase = 'queued' | 'searching' | 'downloading' | 'waiting' | 'processing';
 
 /** All running downloads of one title. */
 export type TitleDownload = {
@@ -52,10 +62,19 @@ export function isRunning(status: string): boolean {
 }
 
 export function phaseOf(parts: DownloadUpdate[]): DownloadPhase {
-    if (parts.every((part) => part.progress >= 1 || part.status === 'processing')) return 'processing';
+    if (parts.every((part) => part.progress >= 1)) {
+        return parts.some((part) => part.processed !== undefined) ? 'processing' : 'waiting';
+    }
     if (parts.some((part) => (part.dlspeed ?? 0) > 0)) return 'downloading';
     if (parts.some((part) => part.state && NO_SOURCE.has(part.state))) return 'searching';
     return parts.every((part) => part.status === 'queued' || part.state === WAITING) ? 'queued' : 'downloading';
+}
+
+/** Percent of the current phase: the transfer first, then the work on the files from 0 again. */
+export function percentOf(parts: DownloadUpdate[]): number {
+    const landed = parts.every((part) => part.progress >= 1);
+    const done = parts.reduce((sum, part) => sum + (landed ? (part.processed ?? 0) : part.progress), 0);
+    return Math.round((done / parts.length) * 100);
 }
 
 const placeOf = (part: DownloadUpdate) => part.queue ?? Number.MAX_SAFE_INTEGER;
@@ -80,7 +99,7 @@ function group(updates: Iterable<DownloadUpdate>): Map<string, TitleDownload> {
             {
                 mediaId,
                 parts: list,
-                percent: Math.round((list.reduce((sum, part) => sum + part.progress, 0) / list.length) * 100),
+                percent: percentOf(list),
                 speed: list.reduce((sum, part) => sum + (part.dlspeed ?? 0), 0),
                 phase: phaseOf(list)
             }

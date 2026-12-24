@@ -1140,6 +1140,7 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
             continue;
         }
 
+        let landing = crate::landing::Landing::new(&row.id);
         let mut landed_any = false;
         let mut land_failed = false;
         let mut gave_way = false;
@@ -1209,11 +1210,8 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
 
                 let ep_dir = format!("{}/S{:02}E{:02}", show_dir, season, episode);
                 let dest = format!("{ep_dir}/video.mp4");
-                let landed = land_video(
-                    Path::new(&src.to_string_lossy().to_string()),
-                    Path::new(&dest),
-                );
-                if let Err(e) = landed {
+                let part = Some((season, episode));
+                if let Err(e) = land_part(&landing, part, &src, Path::new(&dest)) {
                     crate::pe!("[downloads] land S{season:02}E{episode:02} failed: {e}");
                     let db = state.db.lock().await;
                     let _ = db.update_episode_status(&ep_id, "pending");
@@ -1325,7 +1323,7 @@ async fn poll_once(state: &Arc<AppState>) -> Result<(), String> {
             };
 
             let dest = format!("{dest_dir}/video.mp4");
-            if let Err(e) = land_video(&src, Path::new(&dest)) {
+            if let Err(e) = land_part(&landing, ep_se, &src, Path::new(&dest)) {
                 crate::pe!("[downloads] land '{}' failed: {e}", info.name);
                 if let Some(eid) = &ep_id_opt {
                     let _ = state.db.lock().await.update_episode_status(eid, "pending");
@@ -1638,7 +1636,23 @@ fn walk_sidecars(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn land_video(src: &Path, dest_mp4: &Path) -> Result<(), String> {
+/// Lands one video of a download, with the share done reported to `landing`.
+fn land_part(
+    landing: &crate::landing::Landing,
+    part: crate::landing::Part,
+    src: &Path,
+    dest_mp4: &Path,
+) -> Result<(), String> {
+    landing.report(part, 0.0);
+    let landed = land_video(src, dest_mp4, &mut |share| landing.report(part, share));
+    match &landed {
+        Ok(()) => landing.report(part, 1.0),
+        Err(_) => landing.forget(part),
+    }
+    landed
+}
+
+fn land_video(src: &Path, dest_mp4: &Path, on_share: &mut dyn FnMut(f64)) -> Result<(), String> {
     if let Some(parent) = dest_mp4.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1656,7 +1670,7 @@ fn land_video(src: &Path, dest_mp4: &Path) -> Result<(), String> {
             }
         }
     } else {
-        if let Err(e) = crate::ffmpeg::remux_to_mp4(src, dest_mp4) {
+        if let Err(e) = crate::ffmpeg::remux_to_mp4(src, dest_mp4, on_share) {
             let _ = std::fs::remove_file(dest_mp4);
             return Err(e);
         }
@@ -2515,7 +2529,7 @@ pub async fn ingest_local(
     };
 
     let dest = format!("{dest_dir}/video.mp4");
-    if let Err(e) = land_video(src, Path::new(&dest)) {
+    if let Err(e) = land_video(src, Path::new(&dest), &mut |_| {}) {
         return Err(format!("land: {e}"));
     }
 

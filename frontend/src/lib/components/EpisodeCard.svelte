@@ -19,7 +19,7 @@
         status,
         progress = null,
         next = false,
-        downloadPercent = 0,
+        loadPercent = null,
         downloadStats = '',
         airs = null,
         canManage = false,
@@ -42,7 +42,8 @@
         progress?: WatchProgress | null;
         /** Marks the episode started by the Watch button. */
         next?: boolean;
-        downloadPercent?: number;
+        /** Percent of the download or of the work on the file, null when not known. */
+        loadPercent?: number | null;
         downloadStats?: string;
         airs?: string | null;
         canManage?: boolean;
@@ -58,12 +59,11 @@
     const icon = $derived(TONES[tone].icon);
     /** Share of the bar at the bottom of the picture, null without a bar. */
     const bar = $derived(
-        status === 'downloading' ? downloadPercent : left > 0 ? percent(progress!.position, progress!.duration) : null
+        tone === 'loading' ? loadPercent : left > 0 ? percent(progress!.position, progress!.duration) : null
     );
     /** The state in its own colour. A downloaded episode nobody has started has none. */
     const word = $derived.by(() => {
-        if (status === 'processing') return t('dl.processing');
-        if (status === 'downloading') return t('dl.downloading');
+        if (tone === 'loading') return t(`dl.${status}`);
         if (tone === 'soon') return airs;
         if (tone === 'missing') return t('player.episode_missing');
         if (left > 0) return t('cw.left', { t: fmtDuration(left) });
@@ -83,8 +83,8 @@
     <div class="still">
         {#if still}<img src={still} alt="" loading="lazy" decoding="async" />{:else}<span class="nr">{number}</span
             >{/if}
-        {#if status === 'downloading'}
-            <span class="pct">{downloadPercent}%</span>
+        {#if tone === 'loading' && loadPercent !== null}
+            <span class="pct">{loadPercent}%</span>
         {:else if icon}
             <span class="sign"><Icon name={icon} class="w-5 h-5" strokeWidth={2} /></span>
         {/if}

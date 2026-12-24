@@ -138,6 +138,15 @@
         }
         return undefined;
     }
+    /** Share of the work on the file done, undefined until it starts. */
+    function processedForEpisode(virtualSeason: number, episode: number) {
+        const files = downloadForEpisode(virtualSeason, episode)?.episodes ?? [];
+        for (const slot of episodeSlots(virtualSeason, episode)) {
+            const hit = files.find((e) => e.season === slot.season && e.episode === slot.episode);
+            if (hit) return hit.processed;
+        }
+        return undefined;
+    }
     function skippedForEpisode(virtualSeason: number, episode: number) {
         for (const slot of episodeSlots(virtualSeason, episode)) {
             const hit = epSkipped.get(episodeCode(slot.season, slot.episode));
@@ -158,10 +167,20 @@
         const plain = !season.name || /^season \d+$/i.test(season.name);
         return plain ? t('media.season_n', { n: season.season_number }) : season.name;
     }
-    function episodeState(file: Episode | undefined, fraction: number | undefined): EpisodeState {
+    function episodeState(
+        file: Episode | undefined,
+        fraction: number | undefined,
+        processed: number | undefined
+    ): EpisodeState {
         if (file?.file_path) return 'ready';
-        if (file?.status === 'processing' || (fraction !== undefined && fraction >= 1)) return 'processing';
-        return fraction === undefined ? 'missing' : 'downloading';
+        if (file?.status === 'processing' || processed !== undefined) return 'processing';
+        if (fraction === undefined) return 'missing';
+        return fraction >= 1 ? 'waiting' : 'downloading';
+    }
+    /** Percent shown on an episode that is not ready, null when there is none to show. */
+    function loadPercent(status: EpisodeState, fraction = 0, processed?: number): number | null {
+        const share = status === 'downloading' ? fraction : status === 'processing' ? processed : undefined;
+        return share === undefined ? null : Math.round(share * 100);
     }
 
     let loadToken = 0;
@@ -768,13 +787,18 @@
             const season = activeSeason ?? -1;
             const stored = findEpisodeFile(season, ep.episode_number);
             const fraction = progressForEpisode(season, ep.episode_number);
-            const status = episodeState(stored, skippedForEpisode(season, ep.episode_number) ? undefined : fraction);
+            const processed = processedForEpisode(season, ep.episode_number);
+            const status = episodeState(
+                stored,
+                skippedForEpisode(season, ep.episode_number) ? undefined : fraction,
+                processed
+            );
             const progress = stored && watched.get(stored.id);
             const airs = airingLabel(ep.air_date);
             return {
                 ep,
                 stored,
-                fraction,
+                percent: loadPercent(status, fraction, processed),
                 status,
                 progress,
                 airs,
@@ -961,7 +985,7 @@
 
                     {#key activeSeason}
                         <div class="pw-episodes">
-                            {#each rows as { ep, stored, fraction, status, progress, airs, number, download }, i (ep.episode_number)}
+                            {#each rows as { ep, stored, percent, status, progress, airs, number, download }, i (ep.episode_number)}
                                 <EpisodeCard
                                     {number}
                                     title={episodeName(number, ep.name)}
@@ -972,7 +996,7 @@
                                     {status}
                                     {progress}
                                     next={!!stored && stored.id === resume?.episode.id}
-                                    downloadPercent={Math.round((fraction ?? 0) * 100)}
+                                    loadPercent={percent}
                                     downloadStats={transferStats(download)}
                                     {airs}
                                     {canManage}
