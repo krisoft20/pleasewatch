@@ -3,7 +3,6 @@
     import { shelfPoster } from '#lib/mediaKind.ts';
     import type { TitleDownload } from '#lib/downloads.svelte.ts';
     import Icon, { type IconName } from './Icon.svelte';
-    import ProgressRing from './ProgressRing.svelte';
 
     let {
         src,
@@ -27,6 +26,8 @@
         done?: boolean;
         eager?: boolean;
     } = $props();
+
+    const bar = $derived(download ? download.percent : pct);
 </script>
 
 <span class="cover" class:pw-plat-frame={done}>
@@ -47,11 +48,17 @@
         {/key}
     {/if}
     {#if download}
-        <span class="dl"><ProgressRing percent={download.percent} busy={download.phase === 'waiting'} /></span>
+        <span class="dl">
+            {#if download.phase === 'waiting'}
+                <Icon name="clock" class="w-6 h-6" strokeWidth={1.8} />
+            {:else}
+                <b>{download.percent}%</b>
+            {/if}
+        </span>
     {/if}
     {#if badge}<span class="badge">{badge}</span>{/if}
     {#if done}<span class="pw-plat"><Icon name="check-alt" class="w-3 h-3" strokeWidth={3.4} /></span>{/if}
-    {#if pct > 0}<span class="pw-progress"><i style:width="{pct}%"></i></span>{/if}
+    {#if download || pct > 0}<span class="pw-progress"><i style:width="{bar}%"></i></span>{/if}
 </span>
 
 <style>
@@ -99,8 +106,20 @@
         display: grid;
         place-items: center;
         container-type: inline-size;
-        background: rgb(17 18 20 / 0.55);
+        background: rgb(17 18 20 / 0.64);
+        color: #fff;
         inset: 0;
+    }
+    .dl b {
+        font-size: 20px;
+        font-weight: 650;
+        font-variant-numeric: tabular-nums;
+    }
+    /* No room on the small covers of the list, the bar is enough there */
+    @container (width < 60px) {
+        .dl > :global(*) {
+            display: none;
+        }
     }
     .badge {
         position: absolute;
