@@ -46,6 +46,23 @@ const UNTAGGED_AUDIO_LANG: &str = "eng";
 const MAX_CUT_SHARE: f64 = 0.1;
 /// Most seconds a sync may move a line (the same MAX_SHIFT as in pw-whisper-sync).
 const MAX_SYNC_SHIFT: f64 = 900.0;
+/// Limits for "the same dialogue", measured on 400 stored files. Right files score about
+/// 0.7 in both, another episode at most 0.15 in shared starts and 0.48 in overlap.
+const MIN_SHARED_STARTS: f64 = 0.2;
+const MIN_OVERLAP: f64 = 0.6;
+/// The same for a transcript: right files from 0.5, another episode at most 0.4.
+const MIN_SPEECH_OVERLAP: f64 = 0.45;
+/// Seconds a spoken word lasts, a transcript has only the start.
+const SPOKEN_WORD: f64 = 0.4;
+/// Seconds two lines may start apart and still count as the same moment.
+const SAME_START: f64 = 0.3;
+/// Shifts in seconds giving the share of starts shared by chance.
+const CHANCE_SHIFTS: [f64; 8] = [5.0, 9.0, 14.0, 20.0, 27.0, 35.0, 44.0, 54.0];
+/// Steps per second of the on-screen timeline.
+const TIMELINE_RATE: f64 = 10.0;
+/// Files tried for the episode asked for, and for each episode next to it.
+const OWN_CANDIDATES: usize = 5;
+const NEIGHBOUR_CANDIDATES: usize = 2;
 /// Lines at 0:00 from which a stored file counts as damaged by an old sync.
 const DAMAGED_FROM: usize = 5;
 
@@ -901,7 +918,7 @@ async fn run_sync_tool(state: &Arc<AppState>, id: &str, tool: SyncTool) -> Respo
             .into_response();
     }
 
-    if !accept_sync(&input_for_tool, &tmp) {
+    if !accept_sync(&input_for_tool, &tmp, None) {
         drop_tmps(&[&tmp]);
         return (StatusCode::UNPROCESSABLE_ENTITY, "sync result refused").into_response();
     }
@@ -1059,7 +1076,8 @@ pub async fn auto_fetch_for_owner(
     saved
 }
 
-/// Fetches, saves and syncs the most downloaded subtitles in `lang`.
+/// Fetches subtitles in `lang` and saves the first file with the dialogue of the video.
+/// The episodes next to it are searched too, a double episode shifts the numbers.
 async fn fetch_language(
     state: &Arc<AppState>,
     keys: &[String],
@@ -1067,125 +1085,139 @@ async fn fetch_language(
     lang: &str,
     is_default: bool,
 ) -> Option<crate::models::Subtitle> {
-    let upload_dir = upload_dir(state);
-    if let Err(e) = std::fs::create_dir_all(&upload_dir) {
+    if let Err(e) = std::fs::create_dir_all(upload_dir(state)) {
         crate::pe!("[subs] auto-fetch mkdir: {e}");
         return None;
     }
 
-    let mut entries: Vec<WyzieEntry> =
-        match wyzie_search(keys, video.tmdb_id, video.season, video.episode, lang).await {
-            Some(v) => v,
-            None => return None,
-        };
-    entries.sort_by_key(|e| -e.download_count.unwrap_or(0));
-    let candidates: Vec<WyzieEntry> = entries
-        .iter()
-        .filter(|e| !e.hearing_impaired)
-        .chain(entries.iter().filter(|e| e.hearing_impaired))
-        .take(5)
-        .cloned()
-        .collect();
-    if candidates.is_empty() {
-        crate::pi!(
-            "[subs] auto-fetch {lang}: no entries for tmdb={}",
-            video.tmdb_id
-        );
-        return None;
-    }
-
-    let mut got: Option<(Vec<u8>, WyzieEntry)> = None;
-    for (cand_idx, pick) in candidates.iter().enumerate() {
-        let fetch_url = rewrite_wyzie_encoding(&pick.url, lang);
-        match tokio::time::timeout(
-            SUBTITLE_REQUEST_TIMEOUT,
-            fetch_public_subtitle_once(&fetch_url),
-        )
-        .await
-        {
-            Ok(Ok(fetched)) => {
-                let status = fetched.status;
-                if !status.is_success() {
-                    crate::pe!(
-                        "[subs] auto-fetch {lang} cand {cand_idx}: HTTP {status}, trying next"
-                    );
-                    continue;
-                }
-                if fetched.bytes.is_empty() {
-                    crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: empty body");
-                    continue;
-                }
-                got = Some((fetched.bytes, pick.clone()));
-                break;
-            }
-            Ok(Err(e)) => {
-                crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: {}", e.label());
+    let mut seen = std::collections::HashSet::new();
+    for (from, limit) in searched_episodes(video) {
+        for pick in best_entries(keys, from, lang, limit).await {
+            let Some(bytes) = download_entry(&pick, lang).await else {
+                continue;
+            };
+            // the same file is often listed a few times
+            if !seen.insert(bytes.clone()) {
                 continue;
             }
-            Err(_) => {
-                crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: timed out");
+            let Some((id, file)) = store_entry(state, &pick, &bytes, lang) else {
                 continue;
-            }
-        }
-    }
-    let (bytes, pick) = match got {
-        Some(v) => v,
-        None => {
-            crate::pe!(
-                "[subs] auto-fetch {lang}: all {} candidates failed",
-                candidates.len()
+            };
+            let found = place(state, video.owner_id, &file, lang).await;
+            crate::pi!(
+                "[subs] auto-fetch {lang} for {} from episode {:?}: {found:?}",
+                video.owner_id,
+                from.episode
             );
-            return None;
+            let unproven = found == Dialogue::Unknown && from.episode == video.episode;
+            if found == Dialogue::Same || unproven {
+                return save_fetched(state, video.owner_id, &pick, id, &file, lang, is_default)
+                    .await;
+            }
+            let _ = std::fs::remove_file(&file);
         }
-    };
+    }
+    crate::pe!(
+        "[subs] auto-fetch {lang}: nothing matches {}",
+        video.owner_id
+    );
+    None
+}
 
-    let raw_fmt = pick
+fn searched_episodes(video: Wanted<'_>) -> Vec<(Wanted<'_>, usize)> {
+    let mut all = vec![(video, OWN_CANDIDATES)];
+    if let Some(e) = video.episode {
+        let next_to = [e - 1, e + 1].into_iter().filter(|e| *e > 0);
+        all.extend(next_to.map(|e| {
+            let episode = Some(e);
+            (Wanted { episode, ..video }, NEIGHBOUR_CANDIDATES)
+        }));
+    }
+    all
+}
+
+/// Most downloaded first, the ones for the hard of hearing last.
+async fn best_entries(
+    keys: &[String],
+    video: Wanted<'_>,
+    lang: &str,
+    limit: usize,
+) -> Vec<WyzieEntry> {
+    let mut entries = wyzie_search(keys, video.tmdb_id, video.season, video.episode, lang)
+        .await
+        .unwrap_or_default();
+    entries.sort_by_key(|e| (e.hearing_impaired, -e.download_count.unwrap_or(0)));
+    entries.truncate(limit);
+    entries
+}
+
+async fn download_entry(pick: &WyzieEntry, lang: &str) -> Option<Vec<u8>> {
+    let url = rewrite_wyzie_encoding(&pick.url, lang);
+    let fetched =
+        tokio::time::timeout(SUBTITLE_REQUEST_TIMEOUT, fetch_public_subtitle_once(&url)).await;
+    let failed = match fetched {
+        Ok(Ok(f)) if f.status.is_success() && !f.bytes.is_empty() => return Some(f.bytes),
+        Ok(Ok(f)) => format!("HTTP {}, {} bytes", f.status, f.bytes.len()),
+        Ok(Err(e)) => e.label().to_string(),
+        Err(_) => SubtitleFetchError::TimedOut.label().to_string(),
+    };
+    crate::pe!("[subs] auto-fetch {lang}: {failed}, trying next");
+    None
+}
+
+/// Writes a download as WebVTT among the uploads, gives its id and path.
+fn store_entry(
+    state: &AppState,
+    pick: &WyzieEntry,
+    bytes: &[u8],
+    lang: &str,
+) -> Option<(String, std::path::PathBuf)> {
+    let format = pick
         .format
         .as_deref()
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| matches!(s.as_str(), "srt" | "vtt" | "ass" | "ssa"))
         .unwrap_or_else(|| "srt".into());
-
-    let sub_id = uuid::Uuid::new_v4().to_string();
-    let staging = upload_dir.join(format!("{sub_id}.in.{raw_fmt}"));
-    if std::fs::write(&staging, &bytes).is_err() {
-        return None;
-    }
-
-    let dest = upload_dir.join(format!("{sub_id}.vtt"));
-    let ok = crate::ffmpeg::convert_sub(&staging, &dest, lang);
+    let dir = upload_dir(state);
+    let id = uuid::Uuid::new_v4().to_string();
+    let staging = dir.join(format!("{id}.in.{format}"));
+    std::fs::write(&staging, bytes).ok()?;
+    let file = dir.join(format!("{id}.vtt"));
+    let ok = crate::ffmpeg::convert_sub(&staging, &file, lang);
     let _ = std::fs::remove_file(&staging);
     if !ok {
+        let _ = std::fs::remove_file(&file);
         return None;
     }
+    Some((id, file))
+}
 
+async fn save_fetched(
+    state: &AppState,
+    owner_id: &str,
+    pick: &WyzieEntry,
+    id: String,
+    file: &std::path::Path,
+    lang: &str,
+    is_default: bool,
+) -> Option<crate::models::Subtitle> {
     let sub = crate::models::Subtitle {
-        id: sub_id,
-        owner_id: video.owner_id.to_string(),
+        id,
+        owner_id: owner_id.to_string(),
         language: lang.into(),
         label: match pick.source.as_deref().and_then(wyzie_source_name) {
             Some(src) => format!("{} (auto, {src})", lang_label(lang)),
             None => format!("{} (auto)", lang_label(lang)),
         },
         format: "vtt".into(),
-        file_path: dest.to_string_lossy().into_owned(),
+        file_path: file.to_string_lossy().into_owned(),
         is_default,
         media_id: None,
     };
-    let db = state.db.lock().await;
-    if let Err(e) = db.create_subtitle(&sub) {
+    if let Err(e) = state.db.lock().await.create_subtitle(&sub) {
         crate::pe!("[subs] auto-fetch db: {e}");
-        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(file);
         return None;
-    }
-    drop(db);
-    crate::pi!("[subs] auto-fetched {lang} for owner={}", video.owner_id);
-
-    let synced = sync_fetched(state, video.owner_id, &dest, lang, true).await;
-    if synced {
-        crate::pi!("[subs] {lang} synced ok");
-    } else {
-        crate::pe!("[subs] {lang} sync skipped/failed, keeping unsynced");
     }
     Some(sub)
 }
@@ -1267,6 +1299,34 @@ async fn wanted<'a>(state: &AppState, owner_id: &'a str) -> Option<(String, Want
     Some((title, video))
 }
 
+/// Whether a file has the dialogue of the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialogue {
+    Same,
+    Other,
+    /// nothing to compare with
+    Unknown,
+}
+
+/// Syncs a downloaded file and compares the result with the video.
+async fn place(
+    state: &Arc<AppState>,
+    owner_id: &str,
+    file: &std::path::Path,
+    lang: &str,
+) -> Dialogue {
+    let by_own = sync_to_own(state, owner_id, file, lang).await;
+    if by_own != Dialogue::Unknown {
+        return by_own;
+    }
+    sync_to_audio(state, owner_id, file, lang, true).await;
+    match heard_times(&whisper_cache(state, owner_id)) {
+        Some(heard) if fits_speech(&times_of(file), &heard) => Dialogue::Same,
+        Some(_) => Dialogue::Other,
+        None => Dialogue::Unknown,
+    }
+}
+
 async fn sync_fetched(
     state: &Arc<AppState>,
     owner_id: &str,
@@ -1274,15 +1334,47 @@ async fn sync_fetched(
     lang: &str,
     transcribe: bool,
 ) -> bool {
-    // 1. subtitles that came with the video (or were uploaded) have its timing
-    for reference in own_references(state, owner_id, fetched).await {
-        crate::pi!("[sync] {lang} via alass against {}", reference.display());
-        if alass_checked(&reference, fetched, &whisper_cache(state, owner_id)).await {
-            return true;
-        }
-        crate::pe!("[sync] alass failed against this reference");
-    }
+    sync_to_own(state, owner_id, fetched, lang).await == Dialogue::Same
+        || sync_to_audio(state, owner_id, fetched, lang, transcribe).await
+}
 
+/// Lines a file up with subtitles that came with the video (or were uploaded).
+/// Without a match the file is left as it was.
+async fn sync_to_own(
+    state: &Arc<AppState>,
+    owner_id: &str,
+    file: &std::path::Path,
+    lang: &str,
+) -> Dialogue {
+    let references = own_references(state, owner_id, file).await;
+    let Ok(original) = std::fs::read(file) else {
+        return Dialogue::Unknown;
+    };
+    if references.is_empty() {
+        return Dialogue::Unknown;
+    }
+    let words = whisper_cache(state, owner_id);
+    for reference in references {
+        crate::pi!("[sync] {lang} via alass against {}", reference.display());
+        if alass_checked(&reference, file, &words).await
+            && same_dialogue(&times_of(&reference), &times_of(file))
+        {
+            return Dialogue::Same;
+        }
+        crate::pe!("[sync] no match with this reference");
+        let _ = std::fs::write(file, &original);
+    }
+    Dialogue::Other
+}
+
+/// Lines a file up with the audio, in the order of what works best.
+async fn sync_to_audio(
+    state: &Arc<AppState>,
+    owner_id: &str,
+    fetched: &std::path::Path,
+    lang: &str,
+    transcribe: bool,
+) -> bool {
     let video = match resolve_video(state, owner_id).await {
         Some(v) => v,
         None => {
@@ -1292,7 +1384,7 @@ async fn sync_fetched(
     };
     let words = whisper_cache(state, owner_id);
 
-    // 2. subtitles in the spoken language: find each line in a transcript of the audio.
+    // 1. subtitles in the spoken language: find each line in a transcript of the audio.
     //    This follows frame rate drift and the jumps a different cut leaves at ad breaks,
     //    which one global shift (ffsubsync) cannot.
     //    Transcribing takes minutes, so a caller someone is waiting on passes
@@ -1306,7 +1398,7 @@ async fn sync_fetched(
     match outcome {
         Whisper::Synced | Whisper::AlreadyRight => return true,
         Whisper::OtherLanguage => {
-            // 3. other languages: line them up with a spoken-language subtitle,
+            // 2. other languages: line them up with a spoken-language subtitle,
             //    itself first matched to the transcript (cached, so this is quick)
             if let Some(reference) =
                 spoken_reference(state, owner_id, fetched, &video, &words).await
@@ -1322,7 +1414,7 @@ async fn sync_fetched(
         Whisper::Failed => {}
     }
 
-    // 4. alass against the audio itself, 5. one global shift
+    // 3. alass against the audio itself, 4. one global shift
     crate::pi!(
         "[sync] {lang} via alass against the audio of {}",
         video.display()
@@ -1439,7 +1531,7 @@ async fn run_whisper(
     };
     let outcome = match outcome {
         Whisper::Synced
-            if !accept_sync(&tmp_in, &tmp_out)
+            if !accept_sync(&tmp_in, &tmp_out, None)
                 || !crate::ffmpeg::convert_sub(&tmp_out, target, "und") =>
         {
             Whisper::Failed
@@ -1684,15 +1776,25 @@ fn coverage_of(cues: &[(f64, f64)], heard: &[f64]) -> f64 {
     on as f64 / heard.len() as f64
 }
 
-/// Refuses a result with misplaced lines, a few cut off at the start are taken out.
-fn accept_sync(before: &std::path::Path, after: &std::path::Path) -> bool {
+/// Refuses a result with misplaced lines, unless the rest matches the reference: a file can
+/// have a long part missing in the video. Lines cut off at the start are taken out.
+fn accept_sync(
+    before: &std::path::Path,
+    after: &std::path::Path,
+    reference: Option<&[(f64, f64)]>,
+) -> bool {
     let (Ok(old), Ok(new)) = (
         std::fs::read_to_string(before),
         std::fs::read_to_string(after),
     ) else {
         return false;
     };
-    match checked_sync(&old, &new) {
+    let matches = |cues: &[(f64, f64)]| {
+        reference.is_some_and(|r| {
+            cues.len() as f64 >= r.len() as f64 * MIN_REFERENCE_SHARE && same_dialogue(r, cues)
+        })
+    };
+    match checked_sync(&old, &new, matches) {
         Ok(None) => true,
         Ok(Some(trimmed)) => std::fs::write(after, trimmed).is_ok(),
         Err(why) => {
@@ -1703,13 +1805,18 @@ fn accept_sync(before: &std::path::Path, after: &std::path::Path) -> bool {
 }
 
 /// The new text without the lines cut off at the start, None when nothing was cut.
-fn checked_sync(old: &str, new: &str) -> Result<Option<String>, String> {
+fn checked_sync(
+    old: &str,
+    new: &str,
+    matches: impl Fn(&[(f64, f64)]) -> bool,
+) -> Result<Option<String>, String> {
     let (was, now) = (cue_times(old), cue_times(new));
     if now.is_empty() {
         return Err("no lines".into());
     }
+    let kept: Vec<_> = now.iter().copied().filter(|c| c.0 > 0.0).collect();
     let cut = at_start(&now).saturating_sub(at_start(&was));
-    if cut as f64 > now.len() as f64 * MAX_CUT_SHARE {
+    if cut as f64 > now.len() as f64 * MAX_CUT_SHARE && !matches(&kept) {
         return Err(format!("{cut}/{} lines before the start", now.len()));
     }
     let starts = |cues: &[(f64, f64)]| {
@@ -1722,7 +1829,7 @@ fn checked_sync(old: &str, new: &str) -> Result<Option<String>, String> {
         .zip(starts(&now))
         .map(|(a, b)| (b - a).abs())
         .fold(0.0, f64::max);
-    if was.len() == now.len() && furthest > MAX_SYNC_SHIFT {
+    if was.len() == now.len() && furthest > MAX_SYNC_SHIFT && !matches(&kept) {
         return Err(format!("lines moved by {furthest:.0}s"));
     }
     // a single line can really start at zero
@@ -1737,8 +1844,90 @@ fn checked_sync(old: &str, new: &str) -> Result<Option<String>, String> {
     Ok(Some(kept.join("\n\n")))
 }
 
+/// Whether two subtitle files, whatever the languages, belong to the same dialogue.
+fn same_dialogue(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+    shared_starts(a, b) >= MIN_SHARED_STARTS || overlap(a, b) >= MIN_OVERLAP
+}
+
+fn fits_speech(cues: &[(f64, f64)], heard: &[f64]) -> bool {
+    let words: Vec<_> = heard.iter().map(|t| (*t, t + SPOKEN_WORD)).collect();
+    overlap(cues, &words) >= MIN_SPEECH_OVERLAP
+}
+
+/// Share of lines starting together in both, 0 for what chance alone gives, 1 for all.
+fn shared_starts(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if few.is_empty() {
+        return 0.0;
+    }
+    let mut starts: Vec<f64> = many.iter().map(|c| c.0).collect();
+    starts.sort_by(f64::total_cmp);
+    let share = |shift: f64| {
+        let together = few.iter().filter(|c| {
+            let at = c.0 + shift;
+            let next = starts.partition_point(|s| *s < at - SAME_START);
+            starts.get(next).is_some_and(|s| *s <= at + SAME_START)
+        });
+        together.count() as f64 / few.len() as f64
+    };
+    let shifts = CHANCE_SHIFTS.iter().flat_map(|s| [-s, *s]);
+    let chance = shifts.map(share).sum::<f64>() / (CHANCE_SHIFTS.len() * 2) as f64;
+    if chance >= 1.0 {
+        return 0.0;
+    }
+    (share(0.0) - chance) / (1.0 - chance)
+}
+
+/// Correlation of the time with a line on screen, from -1 to 1.
+fn overlap(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let end = a.iter().chain(b).map(|c| c.1).fold(0.0, f64::max);
+    let steps = (end * TIMELINE_RATE) as usize + 1;
+    let timeline = |cues: &[(f64, f64)]| {
+        let mut on = vec![false; steps];
+        for (from, to) in cues {
+            let from = ((from.max(0.0) * TIMELINE_RATE) as usize).min(steps);
+            let to = ((to.max(0.0) * TIMELINE_RATE) as usize + 1).min(steps);
+            on[from..to.max(from)].fill(true);
+        }
+        on
+    };
+    let (a, b) = (timeline(a), timeline(b));
+    let count = |on: &[bool]| on.iter().filter(|x| **x).count() as f64;
+    let both = a.iter().zip(&b).filter(|(x, y)| **x && **y).count() as f64;
+    let (n, a, b) = (steps as f64, count(&a), count(&b));
+    let spread = (a * (n - a) * b * (n - b)).sqrt();
+    if spread == 0.0 {
+        return 0.0;
+    }
+    (n * both - a * b) / spread
+}
+
+fn times_of(file: &std::path::Path) -> Vec<(f64, f64)> {
+    std::fs::read_to_string(file).map_or_else(|_| Vec::new(), |t| cue_times(&t))
+}
+
+/// SRT with the times only. ffmpeg ends a conversion at a stray blank line in a cue.
+fn srt_of_times(cues: &[(f64, f64)]) -> String {
+    let time = |t: f64| {
+        let ms = (t.max(0.0) * 1000.0).round() as u64;
+        let (s, ms) = (ms / 1000, ms % 1000);
+        format!("{:02}:{:02}:{:02},{ms:03}", s / 3600, s / 60 % 60, s % 60)
+    };
+    cues.iter()
+        .enumerate()
+        .map(|(i, (from, to))| {
+            format!(
+                "{0}\n{1} --> {2}\nline {0}\n\n",
+                i + 1,
+                time(*from),
+                time(*to)
+            )
+        })
+        .collect()
+}
+
 fn is_damaged(file: &std::path::Path) -> bool {
-    std::fs::read_to_string(file).is_ok_and(|t| at_start(&cue_times(&t)) > DAMAGED_FROM)
+    at_start(&times_of(file)) > DAMAGED_FROM
 }
 
 fn at_start(cues: &[(f64, f64)]) -> usize {
@@ -1782,7 +1971,14 @@ async fn run_alass_with(
     } else {
         reference.to_path_buf()
     };
-    if is_sub && !crate::ffmpeg::convert_sub(reference, &ref_srt, "und") {
+    let ref_times = is_sub
+        .then(|| times_of(reference))
+        .filter(|t| !t.is_empty());
+    let ref_ready = match &ref_times {
+        Some(times) => std::fs::write(&ref_srt, srt_of_times(times)).is_ok(),
+        None => !is_sub || crate::ffmpeg::convert_sub(reference, &ref_srt, "und"),
+    };
+    if !ref_ready {
         let _ = std::fs::remove_file(&tmp_in);
         return false;
     }
@@ -1840,7 +2036,7 @@ async fn run_alass_with(
     }
 
     let ok = matches!(&result, Ok(Ok(o)) if o.status.success())
-        && accept_sync(&tmp_in, &tmp_out)
+        && accept_sync(&tmp_in, &tmp_out, ref_times.as_deref())
         && crate::ffmpeg::convert_sub(&tmp_out, target, "und");
     let _ = std::fs::remove_file(&tmp_in);
     let _ = std::fs::remove_file(&tmp_out);
@@ -1887,7 +2083,7 @@ async fn run_ffsubsync(video: &std::path::Path, target: &std::path::Path) -> boo
     }
 
     let ok = matches!(&result, Ok(Ok(o)) if o.status.success())
-        && accept_sync(&tmp_in, &tmp_out)
+        && accept_sync(&tmp_in, &tmp_out, None)
         && crate::ffmpeg::convert_sub(&tmp_out, target, "und");
     let _ = std::fs::remove_file(&tmp_in);
     let _ = std::fs::remove_file(&tmp_out);
@@ -2559,39 +2755,120 @@ Looking
 
     /// SRT with a line every ten seconds, moved by `shift` and cut at zero as alass does.
     fn srt(lines: usize, shift: f64) -> String {
-        let time = |t: f64| {
-            let ms = (t.max(0.0) * 1000.0).round() as u64;
-            let (s, ms) = (ms / 1000, ms % 1000);
-            format!("{:02}:{:02}:{:02},{ms:03}", s / 3600, s / 60 % 60, s % 60)
+        let times: Vec<_> = (0..lines)
+            .map(|i| 5.0 + i as f64 * 10.0 + shift)
+            .map(|from| (from, from.max(0.0) + 2.0))
+            .collect();
+        srt_of_times(&times)
+    }
+
+    /// Lines at uneven times, other for every `seed`, like the talk of one episode.
+    fn talk(seed: u64, lines: usize) -> Vec<(f64, f64)> {
+        let mut x = seed;
+        let mut next = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) as f64 / (1u64 << 31) as f64
         };
+        let mut at = 20.0;
         (0..lines)
-            .map(|i| {
-                let from = 5.0 + i as f64 * 10.0 + shift;
-                let (a, b) = (time(from), time(from.max(0.0) + 2.0));
-                format!("{}\n{a} --> {b}\nline {i}\n\n", i + 1)
+            .map(|_| {
+                at += 1.0 + next() * 6.0;
+                let cue = (at, at + 1.0 + next() * 2.0);
+                at = cue.1;
+                cue
             })
             .collect()
     }
 
     #[test]
+    fn another_episode_is_told_apart() {
+        let english = talk(1, 600);
+        // a translation: some lines dropped, starts a little off
+        let polish: Vec<_> = english
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 5 != 0)
+            .map(|(i, c)| (c.0 + (i % 3) as f64 * 0.1, c.1 + 0.2))
+            .collect();
+        let other = talk(2, 600);
+        assert!(same_dialogue(&english, &polish) && same_dialogue(&polish, &english));
+        assert!(!same_dialogue(&english, &other));
+        assert!(!same_dialogue(&english, &[]));
+
+        let words = |cues: &[(f64, f64)]| -> Vec<f64> {
+            cues.iter()
+                .flat_map(|c| [c.0, c.0 + 0.4, c.0 + 0.8])
+                .collect()
+        };
+        assert!(fits_speech(&polish, &words(&english)));
+        assert!(!fits_speech(&other, &words(&english)));
+    }
+
+    #[test]
+    fn a_long_part_missing_in_the_video_is_cut_when_the_rest_matches() {
+        let film = talk(3, 300);
+        let special = talk(4, 200);
+        let long = 1500.0;
+        let whole: Vec<_> = special
+            .iter()
+            .copied()
+            .chain(film.iter().map(|c| (c.0 + long, c.1 + long)))
+            .collect();
+        let moved: Vec<_> = whole
+            .iter()
+            .map(|c| ((c.0 - long).max(0.0), c.1 - long))
+            .collect();
+        let (old, new) = (srt_of_times(&whole), srt_of_times(&moved));
+
+        assert!(checked_sync(&old, &new, |_| false).is_err());
+        let cut = checked_sync(&old, &new, |c| same_dialogue(&film, c))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cue_times(&cut).len(), film.len());
+    }
+
+    #[test]
+    fn episodes_next_to_the_wanted_one_are_searched_last() {
+        let video = |episode| Wanted {
+            owner_id: "v",
+            tmdb_id: 1,
+            season: episode,
+            episode,
+        };
+        let order = |e| -> Vec<_> {
+            searched_episodes(video(e))
+                .iter()
+                .map(|(w, _)| w.episode)
+                .collect()
+        };
+        assert_eq!(order(Some(5)), [Some(5), Some(4), Some(6)]);
+        assert_eq!(order(Some(1)), [Some(1), Some(2)]);
+        assert_eq!(order(None), [None]);
+    }
+
+    #[test]
     fn sync_results_with_misplaced_lines_are_refused() {
         let old = srt(100, 0.0);
-        assert_eq!(checked_sync(&old, &srt(100, -2.0)), Ok(None));
-        assert_eq!(checked_sync(&old, &srt(100, 40.0)), Ok(None));
+        assert_eq!(checked_sync(&old, &srt(100, -2.0), |_| false), Ok(None));
+        assert_eq!(checked_sync(&old, &srt(100, 40.0), |_| false), Ok(None));
         // most of the film before the start, too far, empty
-        assert!(checked_sync(&old, &srt(100, -900.0)).is_err());
-        assert!(checked_sync(&old, &srt(100, 2700.0)).is_err());
-        assert!(checked_sync(&old, "").is_err());
+        assert!(checked_sync(&old, &srt(100, -900.0), |_| false).is_err());
+        assert!(checked_sync(&old, &srt(100, 2700.0), |_| false).is_err());
+        assert!(checked_sync(&old, "", |_| false).is_err());
     }
 
     #[test]
     fn a_recap_missing_in_the_video_is_cut_off() {
         for end in ["\n", "\r\n"] {
             let new = srt(100, -42.0).replace('\n', end);
-            let cut = checked_sync(&srt(100, 0.0), &new).unwrap().unwrap();
+            let cut = checked_sync(&srt(100, 0.0), &new, |_| false)
+                .unwrap()
+                .unwrap();
             assert_eq!(at_start(&cue_times(&cut)), 0);
             assert_eq!(cue_times(&cut).len(), 96);
-            assert!(!cut.contains("line 3\n") && cut.contains("line 4\n"));
+            assert!(!cut.contains("line 4\n") && cut.contains("line 5\n"));
         }
     }
 
