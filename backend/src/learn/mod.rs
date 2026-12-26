@@ -420,6 +420,8 @@ struct CreateCardReq {
     episode_id: Option<String>,
     start: Option<f64>,
     end: Option<f64>,
+    #[serde(default)]
+    audio_track: u32,
 }
 
 fn too_long(s: &Option<String>) -> bool {
@@ -488,7 +490,10 @@ async fn create_card(
     if let (Some((start, end)), Some(stream_id)) = (clip, stream_id) {
         let state = state.clone();
         let id = id.clone();
-        tokio::spawn(async move { cut_card_media(&state, &id, &stream_id, start, end).await });
+        let track = req.audio_track;
+        tokio::spawn(
+            async move { cut_card_media(&state, &id, &stream_id, track, start, end).await },
+        );
     }
     Json(serde_json::json!({ "id": id })).into_response()
 }
@@ -498,7 +503,14 @@ fn card_media_dir(state: &AppState) -> std::path::PathBuf {
 }
 
 /// Cuts the line's audio and a still from the middle of it for a card.
-async fn cut_card_media(state: &AppState, id: &str, stream_id: &str, start: f64, end: f64) {
+async fn cut_card_media(
+    state: &AppState,
+    id: &str,
+    stream_id: &str,
+    track: u32,
+    start: f64,
+    end: f64,
+) {
     let src = match crate::clips::video_file(state, stream_id).await {
         Ok(p) => p,
         Err(why) => {
@@ -516,7 +528,7 @@ async fn cut_card_media(state: &AppState, id: &str, stream_id: &str, start: f64,
     let (audio_c, image_c) = (audio.clone(), image.clone());
     let res = tokio::task::spawn_blocking(move || {
         (
-            crate::ffmpeg::cut_audio(&src, from, span, CARD_AUDIO_BITRATE, &audio_c),
+            crate::ffmpeg::cut_audio(&src, track, from, span, CARD_AUDIO_BITRATE, &audio_c),
             crate::ffmpeg::grab_frame(&src, middle, CARD_IMAGE_HEIGHT, &image_c),
         )
     })

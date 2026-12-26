@@ -1,5 +1,6 @@
 use crate::middleware::AuthUser;
 use crate::models::{ApiError, Clip};
+use crate::subs::absolutise;
 use crate::AppState;
 use axum::{
     body::Body,
@@ -14,6 +15,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const MAX_CLIP_SECS: f64 = 120.0;
+const MAX_CLIP_SIZE: (u32, u32) = (1920, 1080);
+const HDR_TRANSFERS: [&str; 2] = ["smpte2084", "arib-std-b67"];
+/// HDR to ordinary colours, plain HDR looks grey in most chats and phones.
+const TO_SDR: &str = "zscale=pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,\
+    zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
+/// Close to the player's medium white subtitles, sizes on a picture 288 high.
+const BURNED_STYLE: &str = "FontName=Arial,Fontsize=16.5,Bold=1,PrimaryColour=&H00FFFFFF&,\
+    OutlineColour=&H00000000&,BorderStyle=1,Outline=0.9,Shadow=0.4,Alignment=2,MarginV=15";
 
 pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
@@ -38,6 +47,11 @@ pub struct CreateClipBody {
     pub start: f64,
     pub end: f64,
     pub subtitle_id: Option<String>,
+    /// Seconds the lines were moved by hand in the player, later is positive.
+    #[serde(default)]
+    pub subtitle_shift: f64,
+    #[serde(default)]
+    pub audio_track: u32,
 }
 
 async fn handle_create(
@@ -56,14 +70,18 @@ async fn handle_create(
         Err(why) => return err_resp(StatusCode::NOT_FOUND, why),
     };
 
-    let sub_path = if let Some(sid) = body.subtitle_id.as_deref() {
-        let db = state.db.lock().await;
-        match db.find_subtitle_by_id(sid) {
-            Ok(Some(s)) => Some(s.file_path),
-            _ => None,
+    let burned = match body.subtitle_id.as_deref() {
+        None => None,
+        Some(id) => {
+            let path = state.db.lock().await.find_subtitle_path(id).ok().flatten();
+            let Some(path) = path.map(|p| absolutise(&state.media_root, &p)) else {
+                return err_resp(StatusCode::NOT_FOUND, "subtitles not found");
+            };
+            Some(BurnedSubs {
+                path,
+                shift: body.subtitle_shift,
+            })
         }
-    } else {
-        None
     };
 
     let clip_id = uuid::Uuid::new_v4().to_string();
@@ -74,7 +92,15 @@ async fn handle_create(
     }
     let clip_path = clips_dir.join(format!("{clip_id}.mp4"));
 
-    if let Err(e) = encode_clip(&full, &clip_path, body.start, duration, sub_path.as_deref()).await
+    if let Err(e) = encode_clip(
+        &full,
+        &clip_path,
+        body.start,
+        duration,
+        body.audio_track,
+        burned.as_ref(),
+    )
+    .await
     {
         eprintln!("[clips] encode failed: {e}");
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "encode failed");
@@ -119,68 +145,73 @@ async fn handle_create(
     Json(resp).into_response()
 }
 
+struct BurnedSubs {
+    path: PathBuf,
+    shift: f64,
+}
+
+/// Draws the lines into the picture, `ahead` = subtitle time at the first filtered frame.
+fn burn_filter(file: &std::path::Path, ahead: f64) -> String {
+    let file = file
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "\\:");
+    format!(
+        "setpts=PTS+({ahead:.3})/TB,subtitles='{file}':force_style='{BURNED_STYLE}',setpts=PTS-({ahead:.3})/TB"
+    )
+}
+
+async fn is_hdr(src: &std::path::Path) -> bool {
+    let out = tokio::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+        .arg(src)
+        .output()
+        .await;
+    out.is_ok_and(|o| {
+        let transfer = String::from_utf8_lossy(&o.stdout);
+        HDR_TRANSFERS.contains(&transfer.trim().trim_end_matches(','))
+    })
+}
+
 async fn encode_clip(
     src: &std::path::Path,
     dest: &std::path::Path,
     start: f64,
     duration: f64,
-    sub_path: Option<&str>,
+    audio_track: u32,
+    burned: Option<&BurnedSubs>,
 ) -> Result<(), String> {
-    let sub_tmp = if let Some(sp) = sub_path {
-        let abs = std::path::Path::new(sp).to_path_buf();
-        if !abs.exists() {
-            None
-        } else {
-            let tmp = dest.with_extension("sub.vtt");
-            let out = tokio::process::Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-ss",
-                    &start.to_string(),
-                    "-t",
-                    &duration.to_string(),
-                    "-i",
-                ])
-                .arg(&abs)
-                .arg(&tmp)
-                .output()
-                .await
-                .map_err(|e| format!("sub slice spawn: {e}"))?;
-            if !out.status.success() {
-                eprintln!(
-                    "[clips] sub slice failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                None
-            } else {
-                Some(tmp)
-            }
-        }
-    } else {
-        None
-    };
-
-    let fast_seek = (start - 3.0).max(0.0);
-    let slow_seek = start - fast_seek;
-
     let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.args(["-y", "-ss", &fast_seek.to_string(), "-i"])
-        .arg(src)
-        .args(["-ss", &slow_seek.to_string(), "-t", &duration.to_string()]);
+    let opened_at = crate::ffmpeg::seek_args(cmd.as_std_mut(), src, start);
+    cmd.args(["-t", &format!("{duration:.3}")]);
 
-    if let Some(ref tmp) = sub_tmp {
-        let style = "FontName=Arial,Fontsize=18,Bold=1,\
-                     PrimaryColour=&H00FFFFFF&,OutlineColour=&H00000000&,\
-                     BorderStyle=1,Outline=1,Shadow=1,\
-                     Alignment=2,MarginV=30";
-        let filter = format!(
-            "subtitles='{}':force_style='{style}'",
-            tmp.to_string_lossy().replace('\\', "/").replace(':', "\\:")
-        );
-        cmd.args(["-vf", &filter]);
+    let (width, height) = MAX_CLIP_SIZE;
+    let mut filters = vec![format!(
+        "scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    )];
+    if is_hdr(src).await {
+        filters.push(TO_SDR.into());
     }
 
+    // own copy, any character in the original name would need escaping in the filter
+    let lines = dest.with_extension("vtt");
+    if let Some(subs) = burned {
+        tokio::fs::copy(&subs.path, &lines)
+            .await
+            .map_err(|e| format!("subtitles: {e}"))?;
+        filters.push(burn_filter(&lines, opened_at - subs.shift));
+    }
+    cmd.args(["-vf", &filters.join(",")]);
+
     cmd.args([
+        "-map",
+        "0:v:0",
+        "-map",
+        // optional, silent videos have no audio track
+        &format!("{}?", crate::ffmpeg::audio_map(audio_track)),
+        "-map_chapters",
+        "-1",
         "-c:v",
         "libx264",
         "-preset",
@@ -202,13 +233,11 @@ async fn encode_clip(
     ])
     .arg(dest);
 
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("ffmpeg spawn: {e}"))?;
-    if let Some(ref tmp) = sub_tmp {
-        let _ = std::fs::remove_file(tmp);
+    let out = cmd.output().await;
+    if burned.is_some() {
+        let _ = tokio::fs::remove_file(&lines).await;
     }
+    let out = out.map_err(|e| format!("ffmpeg spawn: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let tail = stderr.lines().rev().take(8).collect::<Vec<_>>().join(" | ");
@@ -245,7 +274,7 @@ async fn handle_delete(
     let db = state.db.lock().await;
     match db.delete_clip(&id) {
         Ok(Some(rel)) => {
-            let abs = abs_media_path(&state.media_root, &rel);
+            let abs = absolutise(&state.media_root, &rel);
             let _ = std::fs::remove_file(&abs);
             (StatusCode::NO_CONTENT).into_response()
         }
@@ -270,7 +299,7 @@ async fn handle_serve(
             _ => return err_resp(StatusCode::NOT_FOUND, "not found"),
         }
     };
-    let abs = abs_media_path(&state.media_root, &rel);
+    let abs = absolutise(&state.media_root, &rel);
     if !abs.exists() {
         return err_resp(StatusCode::NOT_FOUND, "file missing");
     }
@@ -353,19 +382,11 @@ pub(crate) async fn video_file(state: &AppState, stream_id: &str) -> Result<Path
             None
         }
     };
-    let full = abs_media_path(&state.media_root, &file_rel.ok_or("media not found")?);
+    let full = absolutise(&state.media_root, &file_rel.ok_or("media not found")?);
     if !full.exists() {
         return Err("video file missing on disk");
     }
     Ok(full)
-}
-
-fn abs_media_path(root: &str, rel: &str) -> PathBuf {
-    if std::path::Path::new(rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        std::path::Path::new(root).join(rel)
-    }
 }
 
 fn public_base(headers: &HeaderMap) -> String {
@@ -470,4 +491,178 @@ fn parse_range(s: &str, total: u64) -> Option<(u64, u64)> {
 
 fn err_resp(status: StatusCode, msg: &str) -> Response {
     (status, Json(ApiError { error: msg.into() })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffmpeg::{cut_audio, probe_media};
+
+    const LANGUAGES: [&str; 3] = ["rus", "ukr", "eng"];
+
+    const PICTURE: &str = "testsrc2=s=320x180:d=6";
+    const DARK: &str = "color=black:s=320x180:r=25:d=8";
+
+    fn sample(dir: &std::path::Path, picture: &str, languages: &[&str]) -> PathBuf {
+        let src = dir.join(format!("sample{}.mp4", languages.len()));
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", picture]);
+        for _ in languages {
+            cmd.args(["-f", "lavfi", "-i", "sine=d=6"]);
+        }
+        cmd.args(["-map", "0:v"]);
+        for (i, language) in languages.iter().enumerate() {
+            cmd.args(["-map", &(i + 1).to_string()])
+                .arg(format!("-metadata:s:a:{i}"))
+                .arg(format!("language={language}"));
+        }
+        assert!(cmd.arg(&src).status().unwrap().success());
+        src
+    }
+
+    fn languages_of(path: &std::path::Path) -> Vec<String> {
+        let tracks = probe_media(path).unwrap().audio_tracks;
+        tracks.into_iter().map(|t| t.language).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn cuts_keep_the_selected_audio_track() {
+        let dir = std::env::temp_dir().join(format!("pw-clip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, card) = (dir.join("clip.mp4"), dir.join("card.m4a"));
+        let src = sample(&dir, PICTURE, &LANGUAGES);
+        let mut heard = Vec::new();
+        for track in 0..LANGUAGES.len() as u32 {
+            encode_clip(&src, &clip, 4.0, 1.0, track, None)
+                .await
+                .unwrap();
+            cut_audio(&src, track, 4.0, 1.0, "96k", &card).unwrap();
+            heard.push((languages_of(&clip), languages_of(&card)));
+        }
+        let silent = encode_clip(&sample(&dir, PICTURE, &[]), &clip, 4.0, 1.0, 0, None).await;
+        let silent_tracks = languages_of(&clip);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        silent.unwrap();
+        assert!(silent_tracks.is_empty());
+        for (i, (clip, card)) in heard.iter().enumerate() {
+            assert_eq!(clip, card);
+            assert_eq!(clip.len(), 1);
+            assert_eq!(clip[0], languages_of_tag(LANGUAGES[i]));
+        }
+    }
+
+    /// First and last second with something bright in the picture.
+    fn lit_span(clip: &std::path::Path) -> Option<(f64, f64)> {
+        const FPS: f64 = 10.0;
+        const SIZE: (usize, usize) = (160, 90);
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(clip)
+            .args(["-vf", &format!("fps={FPS},scale={}:{}", SIZE.0, SIZE.1)])
+            .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output()
+            .unwrap();
+        let lit: Vec<usize> = out
+            .stdout
+            .chunks(SIZE.0 * SIZE.1)
+            .enumerate()
+            .filter(|(_, frame)| frame.iter().any(|&p| p > 128))
+            .map(|(i, _)| i)
+            .collect();
+        Some((*lit.first()? as f64 / FPS, *lit.last()? as f64 / FPS))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn burned_lines_keep_their_time() {
+        let dir = std::env::temp_dir().join(format!("pw-burn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, path) = (dir.join("clip.mp4"), dir.join("it's [pl], 1.vtt"));
+        let cue = "WEBVTT\n\n00:00:05.000 --> 00:00:06.000\n<i>Zażółć gęślą jaźń</i>\n";
+        std::fs::write(&path, cue).unwrap();
+        let src = sample(&dir, DARK, &[]);
+        // clip start, shift by hand, expected second of the line in the clip
+        let cases = [
+            (4.0, 0.0, 1.0),
+            (4.0, 0.5, 1.5),
+            (4.5, -0.3, 0.2),
+            (1.0, 0.0, 4.0),
+        ];
+        let mut seen = Vec::new();
+        for (start, shift, _) in cases {
+            let subs = BurnedSubs {
+                path: path.clone(),
+                shift,
+            };
+            encode_clip(&src, &clip, start, 6.0, 0, Some(&subs))
+                .await
+                .unwrap();
+            seen.push(lit_span(&clip));
+        }
+        encode_clip(&src, &clip, 4.0, 2.0, 0, None).await.unwrap();
+        let plain = lit_span(&clip);
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(plain, None);
+        assert_eq!(left, 3, "sample, subtitles and clip");
+        for ((_, _, from), span) in cases.iter().zip(&seen) {
+            let (first, last) = span.expect("no line in the clip");
+            assert!((first - from).abs() < 0.15, "{seen:?}");
+            assert!((last - from - 0.9).abs() < 0.15, "{seen:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn hdr_becomes_ordinary_full_hd() {
+        let dir = std::env::temp_dir().join(format!("pw-hdr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, clip) = (dir.join("hdr.mp4"), dir.join("clip.mp4"));
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=3840x1744:d=1",
+            ])
+            .args(["-pix_fmt", "yuv420p", "-preset", "ultrafast"])
+            .args([
+                "-x264-params",
+                "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let source_is_hdr = is_hdr(&src).await;
+        let done = encode_clip(&src, &clip, 0.0, 1.0, 0, None).await;
+        let clip_is_hdr = is_hdr(&clip).await;
+        let size = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        done.unwrap();
+        assert!(source_is_hdr);
+        assert!(!clip_is_hdr);
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "1920,872");
+    }
+
+    fn languages_of_tag(tag: &str) -> String {
+        crate::lang::canon_lang_code(tag).unwrap_or(tag).to_string()
+    }
 }

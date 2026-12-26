@@ -742,16 +742,24 @@ fn run_cut(cmd: Command, what: &str) -> Result<(), String> {
     ))
 }
 
-fn seek_args(cmd: &mut Command, src: &Path, at: f64) {
+/// Opens `src` at `at` seconds. Returns the source time at which the filters start.
+pub fn seek_args(cmd: &mut Command, src: &Path, at: f64) -> f64 {
     let fast = (at - PRESEEK_SECS).max(0.0);
     cmd.args(["-y", "-ss", &format!("{fast:.3}"), "-i"])
         .arg(src)
         .args(["-ss", &format!("{:.3}", at - fast)]);
+    fast
 }
 
-/// Cuts the first audio track of `src` from `start` for `duration` seconds into an AAC file.
+/// Stream specifier of an audio track, numbered as in the player.
+pub fn audio_map(track: u32) -> String {
+    format!("0:a:{track}")
+}
+
+/// Cuts an audio track of `src` from `start` for `duration` seconds into an AAC file.
 pub fn cut_audio(
     src: &Path,
+    track: u32,
     start: f64,
     duration: f64,
     bitrate: &str,
@@ -763,7 +771,7 @@ pub fn cut_audio(
         "-t",
         &format!("{duration:.3}"),
         "-map",
-        "0:a:0",
+        &audio_map(track),
         "-vn",
         "-c:a",
         "aac",

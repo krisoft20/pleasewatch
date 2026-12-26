@@ -156,6 +156,7 @@
     let clipMode = $state(false);
     let clipStart = $state(0);
     let clipEnd = $state(0);
+    let clipSubsOn = $state(true);
     let clipCreating = $state(false);
     let clipUrl = $state('');
     let clipFailed = $state(false);
@@ -1038,6 +1039,7 @@
         clipMode = true;
         clipStart = currentTime;
         clipEnd = Math.min(duration, currentTime + 15);
+        clipSubsOn = true;
         clipUrl = '';
         clipFailed = false;
         if (videoEl) videoEl.pause();
@@ -1052,13 +1054,16 @@
         if (clipEnd <= clipStart) return;
         clipCreating = true;
         clipFailed = false;
+        const track = clipSubsOn ? currentSubTrack() : null;
         try {
             const result = await api.createClip({
                 media_id: showMediaId || mediaId,
                 episode_id: currentEpisodeId || null,
                 start: clipStart,
                 end: clipEnd,
-                subtitle_id: null
+                subtitle_id: (track && subtitles[selectedSubIndex]?.id) ?? null,
+                subtitle_shift: (track && cueShifts.get(track)) ?? 0,
+                audio_track: selectedAudioIndex
             });
             clipUrl = `${window.location.origin}${result.url}.mp4`;
         } catch (e) {
@@ -1772,7 +1777,8 @@
             media_id: showMediaId || mediaId || null,
             episode_id: currentEpisodeId ?? null,
             start: span?.[0] ?? null,
-            end: span?.[1] ?? null
+            end: span?.[1] ?? null,
+            audio_track: selectedAudioIndex
         });
     }
 
@@ -1812,7 +1818,6 @@
 
     function selectSubtitle(index: number) {
         selectedSubIndex = index;
-        subtitleOffset = 0;
         if (index >= 0 && index === secondSubIndex) secondSubIndex = -1;
         clearInterval(cueLoadPoller);
         if (videoEl) {
@@ -2057,7 +2062,8 @@
     let spaceHeld = false;
     let singleClickTimer: ReturnType<typeof setTimeout>;
     let lastClickTime = 0;
-    let subtitleOffset = 0;
+    /** Seconds the cues of a track were moved by hand, on top of the times in the file. */
+    const cueShifts = new WeakMap<TextTrack, number>();
 
     function frameStep(forward: boolean) {
         if (!videoEl) return;
@@ -2079,7 +2085,7 @@
             cue.startTime = Math.max(0, cue.startTime + delta);
             cue.endTime = Math.max(0, cue.endTime + delta);
         }
-        subtitleOffset += delta;
+        cueShifts.set(track, (cueShifts.get(track) ?? 0) + delta);
         subSync = Math.round((subSync + delta) * 10) / 10;
         try {
             localStorage.setItem('player-sub-sync', String(subSync));
@@ -2335,7 +2341,6 @@
             audioTracksLoaded = false;
             selectedSubIndex = -1;
             secondSubIndex = -1;
-            subtitleOffset = 0;
             activeCueLines = [];
             secondCueLines = [];
             subCacheBust++;
@@ -2749,6 +2754,8 @@
         <ClipPanel
             bind:clipStart
             bind:clipEnd
+            bind:subsOn={clipSubsOn}
+            subsLabel={subtitles[selectedSubIndex]?.label ?? ''}
             {clipUrl}
             {currentTime}
             {duration}

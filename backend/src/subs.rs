@@ -926,7 +926,7 @@ async fn resolve_video(state: &Arc<AppState>, owner_id: &str) -> Option<std::pat
     None
 }
 
-fn absolutise(root: &str, p: &str) -> std::path::PathBuf {
+pub(crate) fn absolutise(root: &str, p: &str) -> std::path::PathBuf {
     if std::path::Path::new(p).is_absolute() {
         std::path::PathBuf::from(p)
     } else {

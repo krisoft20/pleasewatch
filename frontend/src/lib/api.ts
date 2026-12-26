@@ -461,6 +461,7 @@ export interface NewLearnCard {
     episode_id: string | null;
     start: number | null;
     end: number | null;
+    audio_track: number;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -1349,7 +1350,9 @@ export const api = {
         episode_id?: string | null;
         start: number;
         end: number;
-        subtitle_id?: string | null;
+        subtitle_id: string | null;
+        subtitle_shift: number;
+        audio_track: number;
     }) =>
         request<{
             id: string;

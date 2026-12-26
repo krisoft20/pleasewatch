@@ -5,6 +5,7 @@
     import { t } from '#lib/i18n.svelte.ts';
     import { MOTION } from '#lib/motion.ts';
     import Icon from '../Icon.svelte';
+    import Switch from '../Switch.svelte';
 
     /** Seconds one click moves an end of the clip, also its shortest length. */
     const STEP = 1;
@@ -12,6 +13,8 @@
     let {
         clipStart = $bindable(),
         clipEnd = $bindable(),
+        subsOn = $bindable(),
+        subsLabel,
         clipUrl,
         currentTime,
         duration,
@@ -22,6 +25,9 @@
     }: {
         clipStart: number;
         clipEnd: number;
+        subsOn: boolean;
+        /** Name of the subtitles on the screen, empty without subtitles. */
+        subsLabel: string;
         /** Address of the finished clip, empty until it is made. */
         clipUrl: string;
         currentTime: number;
@@ -58,6 +64,17 @@
     {:else}
         {@render end(t('player.clip_from'), clipStart, setStart)}
         {@render end(t('player.clip_to'), clipEnd, setEnd)}
+        {#if subsLabel}
+            <button
+                class="subs"
+                role="switch"
+                aria-checked={subsOn}
+                title={subsLabel}
+                onclick={() => (subsOn = !subsOn)}
+            >
+                {t('player.subtitles')}<Switch on={subsOn} />
+            </button>
+        {/if}
         <button class="pw-btn is-go" disabled={clipCreating || clipEnd <= clipStart} onclick={onCreate}>
             {clipCreating ? t('player.clip_making') : t('player.clip_make', { time: fmtClock(clipEnd - clipStart) })}
         </button>
@@ -121,6 +138,22 @@
     .time:hover {
         background: var(--pw-up3);
     }
+    .subs {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 34px;
+        padding: 0 4px;
+        border: 0;
+        background: none;
+        color: var(--pw-fg-dim);
+        font: inherit;
+        font-size: 13.5px;
+        cursor: pointer;
+    }
+    .subs[aria-checked='true'] {
+        color: var(--pw-fg);
+    }
     .pw-btn {
         height: 36px;
     }
@@ -137,5 +170,14 @@
         color: var(--pw-danger);
         font-size: 13.5px;
         text-align: center;
+    }
+    @media (max-width: 640px) {
+        .end {
+            justify-content: center;
+            width: 100%;
+        }
+        .end span {
+            width: 24px;
+        }
     }
 </style>
