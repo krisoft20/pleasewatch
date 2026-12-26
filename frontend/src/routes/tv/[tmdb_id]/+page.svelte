@@ -22,6 +22,7 @@
     import PackFilesModal from '#lib/components/PackFilesModal.svelte';
     import CastModal from '#lib/components/CastModal.svelte';
     import CastRow from '#lib/components/CastRow.svelte';
+    import AutoNext from '#lib/components/AutoNext.svelte';
     import CollectionControl from '#lib/components/CollectionControl.svelte';
     import TmdbShelf from '#lib/components/TmdbShelf.svelte';
     import ShareButton from '#lib/components/ShareButton.svelte';
@@ -976,6 +977,10 @@
                             </div>
                         {/if}
                     </div>
+
+                    {#if media}
+                        <AutoNext mediaId={media.id} episodes={media.episodes} airing={airingLabel} />
+                    {/if}
 
                     {#if loadingEps}
                         <EmptyState loading />

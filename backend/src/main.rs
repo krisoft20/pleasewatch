@@ -1,4 +1,5 @@
 mod admin;
+mod ahead;
 mod align;
 mod anilist;
 mod auth;
@@ -252,6 +253,7 @@ async fn main() {
     jackett::spawn_auto_setup(state.clone());
     prowlarr::spawn_auto_setup(state.clone());
     books::spawn_counts(state.clone());
+    ahead::spawn_checks(state.clone());
     live::spawn_refresher();
     tv::spawn_refresher();
     align::spawn_warmup();
@@ -279,6 +281,7 @@ async fn main() {
         .merge(stream::routes(state.clone()))
         .merge(subs::routes(state.clone()))
         .merge(watch::routes(state.clone()))
+        .merge(ahead::routes(state.clone()))
         .merge(manga::routes(state.clone()))
         .merge(books::routes(state.clone()))
         .merge(book_edit::routes(state.clone()))

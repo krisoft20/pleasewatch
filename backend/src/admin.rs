@@ -1190,7 +1190,7 @@ fn read_cpu_percent() -> f64 {
 }
 
 #[cfg(unix)]
-fn disk_usage(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
+pub(crate) fn disk_usage(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -1210,7 +1210,7 @@ fn disk_usage(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(not(unix))]
-fn disk_usage(_path: &std::path::Path) -> (Option<u64>, Option<u64>) {
+pub(crate) fn disk_usage(_path: &std::path::Path) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 

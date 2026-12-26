@@ -735,6 +735,32 @@ pub fn torrent_attrs(t: &crate::models::TorrentOption) -> Vec<(String, String)> 
     out
 }
 
+/// A release known by its title only.
+pub fn option_from_title(title: &str) -> crate::models::TorrentOption {
+    let meta = parse_title_metadata(title);
+    crate::models::TorrentOption {
+        provider: String::new(),
+        provider_id: String::new(),
+        title: title.to_string(),
+        magnet: String::new(),
+        quality: extract_quality(title),
+        size: 0,
+        seeds: 0,
+        peers: 0,
+        audio: meta.audio,
+        video_codec: meta.video_codec,
+        subtitle_info: meta.subtitle_info,
+        release_group: meta.release_group,
+        tags: meta.tags,
+        pref_score: 0.0,
+        aggregator: String::new(),
+    }
+}
+
+pub fn title_attrs(title: &str) -> Vec<(String, String)> {
+    torrent_attrs(&option_from_title(title))
+}
+
 pub fn pack_match(title: &str) -> bool {
     let t = title.to_lowercase();
     t.contains("complete")

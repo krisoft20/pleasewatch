@@ -325,6 +325,15 @@ impl Database {
         )?;
 
         self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS auto_next (
+                user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                media_id    TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (user_id, media_id)
+            );",
+        )?;
+
+        self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS manga (
                 id          TEXT PRIMARY KEY,
                 md_id       TEXT UNIQUE NOT NULL,
@@ -2761,6 +2770,52 @@ impl Database {
         rows.collect()
     }
 
+    pub fn auto_next_on(&self, user_id: &str, media_id: &str) -> Result<bool> {
+        self.conn
+            .prepare("SELECT 1 FROM auto_next WHERE user_id = ?1 AND media_id = ?2")?
+            .exists(params![user_id, media_id])
+    }
+
+    pub fn set_auto_next(&self, user_id: &str, media_id: &str, on: bool) -> Result<()> {
+        let sql = if on {
+            "INSERT OR IGNORE INTO auto_next (user_id, media_id) VALUES (?1, ?2)"
+        } else {
+            "DELETE FROM auto_next WHERE user_id = ?1 AND media_id = ?2"
+        };
+        self.conn.execute(sql, params![user_id, media_id])?;
+        Ok(())
+    }
+
+    /// User and series of every switch turned on.
+    pub fn list_auto_next(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT user_id, media_id FROM auto_next ORDER BY created_at")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// The episode watched last, counted from `share` of its length.
+    pub fn last_episode_past(
+        &self,
+        user_id: &str,
+        media_id: &str,
+        share: f64,
+    ) -> Result<Option<Episode>> {
+        self.conn
+            .query_row(
+                "SELECT e.id, e.media_id, e.season, e.episode, e.title, e.file_path, e.duration, e.status, e.source_name, e.intro_start, e.intro_end, e.credits_start
+                 FROM watch_progress p JOIN episodes e ON e.id = p.episode_id
+                 WHERE p.user_id = ?1 AND p.media_id = ?2
+                   AND (p.completed = 1 OR (p.duration > 0 AND p.position >= p.duration * ?3))
+                 ORDER BY p.updated_at DESC, e.season DESC, e.episode DESC
+                 LIMIT 1",
+                params![user_id, media_id, share],
+                map_episode,
+            )
+            .optional()
+    }
+
     pub fn create_download(&self, d: &Download) -> Result<()> {
         self.conn.execute(
             "INSERT INTO downloads (id, media_id, episode_id, magnet, qbit_hash, status, save_path, title, requested_by, created_at)
@@ -4869,6 +4924,42 @@ mod tests {
             .unwrap();
         assert_eq!(unchanged.status, "completed");
         assert_eq!(collection_auto(&db, "user-1", "tv", 551), 0);
+    }
+
+    #[test]
+    fn next_episode_switch_and_the_last_watched_episode() {
+        let db = collection_db();
+        add_user(&db, "user-1");
+        db.conn
+            .execute_batch(
+                "INSERT INTO media (id, tmdb_id, media_type, title, status, is_anime)
+                 VALUES ('show', 700, 'tv', 'Show', 'ready', 0);
+                 INSERT INTO episodes (id, media_id, season, episode, file_path, status)
+                 VALUES ('e1', 'show', 1, 1, 'e1.mkv', 'ready'), ('e2', 'show', 1, 2, 'e2.mkv', 'ready');",
+            )
+            .unwrap();
+        db.set_auto_next("user-1", "show", true).unwrap();
+        db.set_auto_next("user-1", "show", true).unwrap();
+        assert!(db.auto_next_on("user-1", "show").unwrap());
+        assert_eq!(db.list_auto_next().unwrap().len(), 1);
+
+        let last = || {
+            db.last_episode_past("user-1", "show", 0.5)
+                .unwrap()
+                .map(|e| e.id)
+        };
+        assert_eq!(last(), None);
+        db.upsert_progress("user-1", "show", Some("e1"), 60, 100)
+            .unwrap();
+        db.upsert_progress("user-1", "show", Some("e2"), 40, 100)
+            .unwrap();
+        assert_eq!(last().as_deref(), Some("e1"));
+        db.upsert_progress("user-1", "show", Some("e2"), 50, 100)
+            .unwrap();
+        assert_eq!(last().as_deref(), Some("e2"));
+
+        db.delete_media("show").unwrap();
+        assert!(!db.auto_next_on("user-1", "show").unwrap());
     }
 
     #[test]

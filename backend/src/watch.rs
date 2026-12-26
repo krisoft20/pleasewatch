@@ -56,6 +56,11 @@ async fn handle_save(
         eprintln!("[watch] save failed: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
     }
+    drop(db);
+    if let Some(episode) = b.episode_id.as_deref().filter(|_| b.duration > 0) {
+        let share = b.position as f64 / b.duration as f64;
+        crate::ahead::on_progress(&state, &auth.id, &b.media_id, episode, share);
+    }
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 

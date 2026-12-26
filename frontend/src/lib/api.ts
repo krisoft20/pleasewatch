@@ -886,6 +886,19 @@ export function uploadError(xhr: XMLHttpRequest): string {
     }
 }
 
+/** Automatic download of the next episode of a series. */
+export type AutoNext = {
+    on: boolean;
+    /** A search is running or is about to start. */
+    checking: boolean;
+    next: {
+        season: number;
+        episode: number;
+        outcome: 'ready' | 'downloading' | 'waiting' | 'not_found' | 'no_space' | 'skipped' | 'failed';
+        air_date: string | null;
+    } | null;
+};
+
 export const api = {
     register: (username: string, email: string, password: string) =>
         request<{ message: string; role: string }>('/api/auth/register', {
@@ -1044,7 +1057,10 @@ export const api = {
             body: JSON.stringify({ owner_id: mediaId, url, language, label })
         }),
 
-    autoDownloadNext: async (..._args: unknown[]) => ({}) as any,
+    autoNext: (mediaId: string) => request<AutoNext>(`/api/media/${mediaId}/auto-next`),
+
+    setAutoNext: (mediaId: string, on: boolean) =>
+        request<AutoNext>(`/api/media/${mediaId}/auto-next`, { method: 'PUT', body: JSON.stringify({ on }) }),
 
     saveProgress: (body: { media_id: string; episode_id?: string | null; position: number; duration: number }) =>
         request<{ ok: boolean }>('/api/watch/save', {

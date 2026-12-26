@@ -38,7 +38,7 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SearchSource {
+pub enum SearchSource {
     Jackett,
     Prowlarr,
     Ext,
@@ -46,12 +46,22 @@ enum SearchSource {
 }
 
 #[derive(Deserialize)]
-struct SearchQuery {
-    q: String,
-    kind: Option<String>,
-    imdb: Option<String>,
-    source: Option<SearchSource>,
-    abs: Option<i32>,
+pub struct SearchQuery {
+    pub q: String,
+    pub kind: Option<String>,
+    pub imdb: Option<String>,
+    pub source: Option<SearchSource>,
+    pub abs: Option<i32>,
+    /// Only single episodes of this very title, for downloads without a person choosing.
+    #[serde(skip)]
+    pub exact: bool,
+}
+
+/// Status and text of a failed request.
+pub type Refusal = (StatusCode, String);
+
+fn refuse<T>(status: StatusCode, msg: &str) -> Result<T, Refusal> {
+    Err((status, msg.to_string()))
 }
 
 async fn handle_search(
@@ -59,10 +69,21 @@ async fn handle_search(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
 ) -> impl IntoResponse {
+    match find_releases(&state, &auth.id, q).await {
+        Ok(found) => Json(found).into_response(),
+        Err((status, msg)) => err(status, &msg),
+    }
+}
+
+pub async fn find_releases(
+    state: &Arc<AppState>,
+    user_id: &str,
+    q: SearchQuery,
+) -> Result<Vec<TorrentOption>, Refusal> {
     let mut jackett = state.jackett.lock().await.clone();
     let mut prowlarr = state.prowlarr.lock().await.clone();
     if jackett.is_none() && prowlarr.is_none() {
-        return err(
+        return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "no torrent indexer configured",
         );
@@ -82,19 +103,19 @@ async fn handle_search(
 
     if bits {
         if !crate::bitsearch::enabled() || q.q.trim().is_empty() {
-            return Json::<Vec<TorrentOption>>(Vec::new()).into_response();
+            return Ok(Vec::new());
         }
     }
 
     if ext && !crate::ext::enabled() {
-        return Json::<Vec<TorrentOption>>(Vec::new()).into_response();
+        return Ok(Vec::new());
     }
     if jackett.is_none() && prowlarr.is_none() && !ext && !bits {
-        return Json::<Vec<TorrentOption>>(Vec::new()).into_response();
+        return Ok(Vec::new());
     }
 
     if q.q.trim().is_empty() {
-        return Json::<Vec<TorrentOption>>(Vec::new()).into_response();
+        return Ok(Vec::new());
     }
 
     let cats: &[i32] = match q.kind.as_deref() {
@@ -106,7 +127,7 @@ async fn handle_search(
     };
 
     let indexers = if jackett.is_some() {
-        resolve_indexers(&state, q.kind.as_deref()).await
+        resolve_indexers(state, q.kind.as_deref()).await
     } else {
         Vec::new()
     };
@@ -259,7 +280,7 @@ async fn handle_search(
         }
         if !skip_episode_match {
             let p = crate::jackett::parse_title(&t.title);
-            if !marker_ok(&p) {
+            if !marker_ok(&p) || (q.exact && !show_ok(&p)) {
                 continue;
             }
         }
@@ -283,7 +304,9 @@ async fn handle_search(
         items.push(t);
     }
 
-    if items.len() < 5 {
+    if q.exact {
+        items.retain(|t| !crate::jackett::parse_title(&t.title).is_pack);
+    } else if items.len() < 5 {
         items.extend(fallback);
     }
     if is_anime {
@@ -377,18 +400,18 @@ async fn handle_search(
 
     if is_book {
         items.truncate(120);
-        return Json(items).into_response();
+        return Ok(items);
     }
 
     let mut pref_map = std::collections::HashMap::<(String, String), f64>::new();
     {
         let db = state.db.lock().await;
         let admin_ids = db.list_admin_ids().unwrap_or_default();
-        let is_admin = admin_ids.iter().any(|a| a == &auth.id);
-        let mut who = vec![auth.id.clone()];
+        let is_admin = admin_ids.iter().any(|a| a == user_id);
+        let mut who = vec![user_id.to_string()];
         if !is_admin {
             for a in &admin_ids {
-                if a != &auth.id {
+                if a != user_id {
                     who.push(a.clone());
                 }
             }
@@ -396,13 +419,13 @@ async fn handle_search(
         match db.get_torrent_prefs(&who) {
             Ok(rows) => {
                 for (uid, kind, value, weighted) in rows {
-                    let w = if uid == auth.id { 1.5 } else { 1.0 };
+                    let w = if uid == user_id { 1.5 } else { 1.0 };
                     *pref_map.entry((kind, value)).or_insert(0.0) += weighted * w;
                 }
                 crate::pi!(
                     "[downloads] loaded {} pref entries for user={}",
                     pref_map.len(),
-                    auth.id
+                    user_id
                 );
             }
             Err(e) => eprintln!("[downloads] pref load: {e}"),
@@ -416,7 +439,7 @@ async fn handle_search(
     items.sort_by(by_preference);
     items.truncate(120);
 
-    Json(items).into_response()
+    Ok(items)
 }
 
 /// Codecs without playback on every device, older Apple ones for example.
@@ -598,23 +621,34 @@ async fn handle_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 async fn handle_create(
     Extension(auth): Extension<AuthUser>,
     State(state): State<Arc<AppState>>,
-    Json(mut body): Json<DownloadRequest>,
+    Json(body): Json<DownloadRequest>,
 ) -> impl IntoResponse {
+    match start_download(&state, &auth.id, body).await {
+        Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+        Err((status, msg)) => err(status, &msg),
+    }
+}
+
+pub async fn start_download(
+    state: &Arc<AppState>,
+    user_id: &str,
+    mut body: DownloadRequest,
+) -> Result<Download, Refusal> {
     let qbit = state.qbit.lock().await.clone();
     let Some(qbit) = qbit else {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "qbit not configured");
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "qbit not configured");
     };
     if body.magnet.starts_with("ext:") {
         match crate::ext::resolve(&body.magnet).await {
             Ok(m) => body.magnet = m,
             Err(e) => {
                 crate::pe!("[ext] resolve {} failed: {e}", body.magnet);
-                return err(StatusCode::BAD_GATEWAY, &format!("ext.to: {e}"));
+                return refuse(StatusCode::BAD_GATEWAY, &format!("ext.to: {e}"));
             }
         }
     }
     if !body.magnet.starts_with("magnet:") && !body.magnet.starts_with("http") {
-        return err(StatusCode::BAD_REQUEST, "invalid magnet or torrent url");
+        return refuse(StatusCode::BAD_REQUEST, "invalid magnet or torrent url");
     }
 
     let want = btih(&body.magnet);
@@ -627,12 +661,12 @@ async fn handle_create(
         .find(|d| d.magnet == body.magnet || (want.is_some() && btih(&d.magnet) == want))
     {
         crate::pi!("[downloads] skipped duplicate of {}", d.id);
-        return err(StatusCode::CONFLICT, "already downloading");
+        return refuse(StatusCode::CONFLICT, "already downloading");
     }
 
-    let media_id = match resolve_media_id(&state, &body, &auth).await {
+    let media_id = match resolve_media_id(state, &body, user_id).await {
         Ok(id) => id,
-        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+        Err(msg) => return refuse(StatusCode::BAD_REQUEST, &msg),
     };
 
     let episode_id = match (body.episode_id.clone(), body.season, body.episode) {
@@ -675,7 +709,7 @@ async fn handle_create(
         status: "queued".into(),
         save_path: save_path.clone(),
         title: body.title.clone(),
-        requested_by: Some(auth.id.clone()),
+        requested_by: Some(user_id.to_string()),
         created_at: now,
         completed_at: None,
     };
@@ -684,7 +718,7 @@ async fn handle_create(
         let db = state.db.lock().await;
         if let Err(e) = db.create_download(&row) {
             crate::pe!("[downloads] db insert failed: {e}");
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "db error");
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "db error");
         }
     }
 
@@ -695,7 +729,7 @@ async fn handle_create(
         crate::pe!("[downloads] qbit add failed: {e}");
         let db = state.db.lock().await;
         let _ = db.delete_download(&id);
-        return err(StatusCode::BAD_GATEWAY, &format!("qbit: {e}"));
+        return refuse(StatusCode::BAD_GATEWAY, &format!("qbit: {e}"));
     }
 
     {
@@ -704,7 +738,7 @@ async fn handle_create(
         if let Some(t) = &body.torrent {
             let attrs = crate::jackett::torrent_attrs(t);
             if !attrs.is_empty() {
-                let _ = db.bump_torrent_prefs(&auth.id, &attrs);
+                let _ = db.bump_torrent_prefs(user_id, &attrs);
             }
         }
     }
@@ -734,13 +768,13 @@ async fn handle_create(
         media_id
     );
 
-    (StatusCode::CREATED, Json(row)).into_response()
+    Ok(row)
 }
 
 async fn resolve_media_id(
     state: &Arc<AppState>,
     body: &DownloadRequest,
-    auth: &AuthUser,
+    user_id: &str,
 ) -> Result<String, String> {
     if let Some(id) = body.media_id.as_deref() {
         let db = state.db.lock().await;
@@ -804,7 +838,7 @@ async fn resolve_media_id(
         file_path: None,
         duration: None,
         status: "pending".into(),
-        added_by: Some(auth.id.clone()),
+        added_by: Some(user_id.to_string()),
         added_at: now,
         activity_at: None,
         activity_label: None,

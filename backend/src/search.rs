@@ -189,43 +189,43 @@ async fn handle_detail(
 
     let result = match kind.as_str() {
         "movie" => tmdb::movie(&key, tmdb_id, &lang).await,
-        "tv" => tmdb::tv(&key, tmdb_id, &lang).await,
+        "tv" => tv_detail(&state, tmdb_id, &lang).await,
         _ => return error_resp(StatusCode::BAD_REQUEST, "kind must be 'movie' or 'tv'"),
     };
 
     match result {
-        Ok(Some(mut d)) => {
-            if kind == "tv" {
-                let is_animation = d.genres.iter().any(|g| g.eq_ignore_ascii_case("animation"));
-                if is_animation {
-                    if let Some(imdb_id) = d.imdb_id.clone() {
-                        let omdb_keys = state.omdb_keys_rotated().await;
-                        if !omdb_keys.is_empty() {
-                            let counts = crate::omdb::season_ep_counts(&omdb_keys, &imdb_id).await;
-                            let tmdb_seasons = d
-                                .seasons
-                                .as_ref()
-                                .map(|s| s.iter().filter(|x| x.season_number >= 1).count() as i32)
-                                .unwrap_or(0);
-                            if counts.len() as i32 > tmdb_seasons
-                                && !counts.is_empty()
-                                && tmdb_seasons <= 1
-                            {
-                                crate::pi!("[omdb] {imdb_id} re-bucket (animation): tmdb={tmdb_seasons}seasons omdb={:?}", counts);
-                                d.omdb_seasons = Some(counts);
-                            }
-                        }
-                    }
-                }
-            }
-            Json(d).into_response()
-        }
+        Ok(Some(d)) => Json(d).into_response(),
         Ok(None) => error_resp(StatusCode::NOT_FOUND, "not found"),
         Err(e) => {
             eprintln!("[search] tmdb error: {e}");
             error_resp(StatusCode::BAD_GATEWAY, "tmdb error")
         }
     }
+}
+
+/// Series details. One long season of an animation is split like on IMDb.
+pub async fn tv_detail(
+    state: &AppState,
+    tmdb_id: i64,
+    lang: &str,
+) -> reqwest::Result<Option<crate::models::TmdbDetail>> {
+    let Some(mut d) = tmdb::tv(&state.tmdb_key().await, tmdb_id, lang).await? else {
+        return Ok(None);
+    };
+    let is_animation = d.genres.iter().any(|g| g.eq_ignore_ascii_case("animation"));
+    let listed = d.seasons.iter().flatten();
+    let tmdb_seasons = listed.filter(|s| s.season_number >= 1).count();
+    if let Some(imdb_id) = d.imdb_id.as_deref().filter(|_| is_animation) {
+        let omdb_keys = state.omdb_keys_rotated().await;
+        if !omdb_keys.is_empty() {
+            let counts = crate::omdb::season_ep_counts(&omdb_keys, imdb_id).await;
+            if tmdb_seasons <= 1 && counts.len() > tmdb_seasons {
+                crate::pi!("[omdb] {imdb_id} re-bucket (animation): tmdb={tmdb_seasons}seasons omdb={counts:?}");
+                d.omdb_seasons = Some(counts);
+            }
+        }
+    }
+    Ok(Some(d))
 }
 
 async fn handle_season(

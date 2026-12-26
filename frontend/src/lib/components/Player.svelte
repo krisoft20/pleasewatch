@@ -341,7 +341,6 @@
     let nextCountdown = $state(5);
     let nextCountdownTimer: ReturnType<typeof setInterval>;
     let srcSwitching = false;
-    let autoDownloadTriggered = false;
     let autoPlayCount = 0;
     let showStillWatching = $state(false);
     let stillWatchingTimeout: ReturnType<typeof setTimeout>;
@@ -935,25 +934,6 @@
                 !nextEpisodeDismissed
             ) {
                 triggerNextEpisode();
-            }
-            if (showMediaId && currentSeason > 0 && currentEpisodeNum > 0 && duration > 0 && !autoDownloadTriggered) {
-                const progress = currentTime / duration;
-                /*
-        if (progress > 0.5) {
-          autoDownloadTriggered = true;
-          console.log("[binge] auto-downloading next episode");
-          api
-            .autoDownloadNext(showMediaId, currentSeason, currentEpisodeNum)
-            .then((r) => {
-              if (r.status === "downloading") {
-                console.log(
-                  `[binge] queued S${currentSeason}E${r.episode}: ${r.torrent}`,
-                );
-              }
-            })
-            .catch(() => {});
-        }
-        */
             }
         }
         updateBuffered();
@@ -2334,7 +2314,6 @@
         if (src !== lastSrc && videoEl) {
             lastSrc = src;
             srcSwitching = true;
-            autoDownloadTriggered = false;
             showNextOverlay = false;
             nextEpisodeDismissed = false;
             introSkipped = false;
