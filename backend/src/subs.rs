@@ -40,6 +40,8 @@ const ON_SCREEN_PAD: f64 = 0.15;
 /// Share of the target's lines a reference needs, forced subtitles have only a few.
 const MIN_REFERENCE_SHARE: f64 = 0.5;
 const MAX_REFERENCES: usize = 3;
+/// Language assumed for a video with no language given on any audio track.
+const UNTAGGED_AUDIO_LANG: &str = "eng";
 /// Share of lines a sync may move before the start of the video, room for a recap.
 const MAX_CUT_SHARE: f64 = 0.1;
 /// Most seconds a sync may move a line (the same MAX_SHIFT as in pw-whisper-sync).
@@ -1458,18 +1460,7 @@ async fn spoken_reference(
     video: &std::path::Path,
     words: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    #[derive(Deserialize)]
-    struct Heard {
-        lang: Option<String>,
-    }
-    let spoken = std::fs::read(words)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Heard>(&b).ok())
-        .and_then(|h| h.lang)?;
-    let spoken = lang_code_canon(&spoken);
-    if spoken == "und" {
-        return None;
-    }
+    let spoken = transcript_lang(words)?;
     let exclude_str = exclude.to_string_lossy().into_owned();
     let subs = {
         let db = state.db.lock().await;
@@ -1499,7 +1490,47 @@ async fn spoken_reference(
     None
 }
 
-/// Complete subtitles with the video's own timing, tracks from the file before uploads.
+fn transcript_lang(words: &std::path::Path) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Heard {
+        lang: Option<String>,
+    }
+    let heard: Heard = serde_json::from_slice(&std::fs::read(words).ok()?).ok()?;
+    crate::lang::canon_lang_code(&heard.lang?)
+}
+
+/// Languages of the audio, the main one first.
+async fn audio_langs(state: &Arc<AppState>, owner_id: &str) -> Vec<&'static str> {
+    if let Some(lang) = transcript_lang(&whisper_cache(state, owner_id)) {
+        return vec![lang];
+    }
+    let video = resolve_video(state, owner_id).await;
+    let probe = tokio::task::spawn_blocking(move || crate::ffmpeg::probe_media(&video?).ok())
+        .await
+        .ok()
+        .flatten();
+    let tagged: Vec<_> = probe
+        .iter()
+        .flat_map(|p| &p.audio_tracks)
+        .filter_map(|t| crate::lang::canon_lang_code(&t.language))
+        .collect();
+    if tagged.is_empty() {
+        vec![UNTAGGED_AUDIO_LANG]
+    } else {
+        tagged
+    }
+}
+
+/// Place of a subtitle language among the audio languages, all others come last.
+fn lang_rank(lang: &str, audio: &[&str]) -> usize {
+    audio
+        .iter()
+        .position(|a| crate::lang::same_lang(a, lang))
+        .unwrap_or(audio.len())
+}
+
+/// Complete subtitles with the video's own timing: tracks from the file before uploads,
+/// spoken languages first, since translated tracks can be a second or more off.
 async fn own_references(
     state: &Arc<AppState>,
     owner_id: &str,
@@ -1510,15 +1541,22 @@ async fn own_references(
         db.list_subtitles_for_owner(owner_id).unwrap_or_default()
     };
     let uploads = upload_dir(state);
-    let mut own: Vec<std::path::PathBuf> = subs
+    let audio = audio_langs(state, owner_id).await;
+    let mut own: Vec<_> = subs
         .iter()
         .filter(|s| !is_fetched_label(&s.label))
-        .map(|s| absolutise(&state.media_root, &s.file_path))
-        .filter(|p| p != target && full_enough(p, target) && !is_damaged(p))
+        .map(|s| {
+            let path = absolutise(&state.media_root, &s.file_path);
+            (
+                (path.starts_with(&uploads), lang_rank(&s.language, &audio)),
+                path,
+            )
+        })
+        .filter(|(_, p)| p != target && full_enough(p, target) && !is_damaged(p))
         .collect();
-    own.sort_by_key(|p| p.starts_with(&uploads));
+    own.sort_by_key(|(rank, _)| *rank);
     own.truncate(MAX_REFERENCES);
-    own
+    own.into_iter().map(|(_, path)| path).collect()
 }
 
 fn full_enough(reference: &std::path::Path, target: &std::path::Path) -> bool {
@@ -2555,6 +2593,14 @@ Looking
             assert_eq!(cue_times(&cut).len(), 96);
             assert!(!cut.contains("line 3\n") && cut.contains("line 4\n"));
         }
+    }
+
+    #[test]
+    fn subtitles_in_a_spoken_language_rank_first() {
+        let mut langs = ["dan", "pl", "en", "Arabic", "rus"];
+        langs.sort_by_key(|l| lang_rank(l, &["rus", "eng"]));
+        assert_eq!(langs, ["rus", "en", "dan", "pl", "Arabic"]);
+        assert_eq!(lang_rank("eng", &[UNTAGGED_AUDIO_LANG]), 0);
     }
 
     #[test]
