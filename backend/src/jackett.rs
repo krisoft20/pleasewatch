@@ -278,7 +278,7 @@ impl Jackett {
                 me.search_one(&idx, &q, &cats, imdb.as_deref())
                     .await
                     .unwrap_or_else(|e| {
-                        eprintln!("[jackett] '{idx}' failed: {e}");
+                        eprintln!("[jackett] '{idx}' failed: {}", e.without_url());
                         Vec::new()
                     })
             });

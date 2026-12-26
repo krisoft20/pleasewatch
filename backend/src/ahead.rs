@@ -16,6 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    ops::RangeInclusive,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -34,6 +35,8 @@ const MAX_SIZE: i64 = 20 * GB;
 /// The download and the converted file are on the disk at the same time.
 const COPIES: i64 = 2;
 const DISK_RESERVE: i64 = 30 * GB;
+/// Four digits read as a year, a resolution is outside of the range.
+const POSSIBLE_YEARS: RangeInclusive<i32> = 1950..=2100;
 /// Words of releases dubbed into another language.
 const DUB_WORDS: &[&str] = &[
     "dub",
@@ -328,9 +331,13 @@ async fn next_episode(
         abs: Some(earlier_episodes(&detail, split.as_deref(), next.season)),
         exact: true,
     };
-    let found = find_releases(state, user, query)
+    let mut found = find_releases(state, user, query)
         .await
         .map_err(|(_, e)| e)?;
+    let years = year_of(detail.year.as_deref()).zip(year_of(next.air_date.as_deref()));
+    if let Some((first, latest)) = years {
+        found.retain(|t| !names_other_year(&t.title, &detail.title, first..=latest));
+    }
     let previous = release_name(&current, &downloads);
     let Some(pick) = best_release(found, previous) else {
         return result(Outcome::NotFound);
@@ -501,6 +508,25 @@ fn best_release(found: Vec<TorrentOption>, previous: Option<&str>) -> Option<Tor
     best.map(|(_, release)| release)
 }
 
+fn year_of(date: Option<&str>) -> Option<i32> {
+    date?.get(..4)?.parse().ok()
+}
+
+/// Two series can have the same title. A release often has the year of the series in the name.
+fn names_other_year(release: &str, show: &str, years: RangeInclusive<i32>) -> bool {
+    let numbers = |text: &str| -> Vec<i32> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.len() == 4)
+            .filter_map(|word| word.parse().ok())
+            .collect()
+    };
+    let in_show = numbers(show);
+    let near = years.start() - 1..=years.end() + 1;
+    numbers(release)
+        .iter()
+        .any(|n| POSSIBLE_YEARS.contains(n) && !in_show.contains(n) && !near.contains(n))
+}
+
 fn is_dub(title: &str) -> bool {
     let cyrillic = |c: char| ('\u{0400}'..='\u{04FF}').contains(&c);
     title.contains(cyrillic)
@@ -641,6 +667,20 @@ mod tests {
         let mut av1 = release("Show S01E03 1080p AV1", 50, 3);
         av1.pref_score = -1.0;
         assert!(none(av1));
+    }
+
+    #[test]
+    fn a_series_with_the_same_title_is_told_apart_by_the_year() {
+        let other = |release, show| names_other_year(release, show, 2022..=2022);
+        assert!(other("Big Mouth 2017 S01E05 1080p WEB", "Big Mouth"));
+        assert!(!other("Big.Mouth.S01E05.(2022).1080p", "Big Mouth"));
+        assert!(!other("Big Mouth S01E05 2160p", "Big Mouth"));
+        assert!(!other("1984 S01E05 2023 1080p", "1984"));
+        assert!(!names_other_year(
+            "Show 2026 S05E01 1080p",
+            "Show",
+            2021..=2026
+        ));
     }
 
     #[test]
