@@ -3007,19 +3007,7 @@ impl Database {
                 "SELECT id, owner_id, language, label, format, file_path, is_default
              FROM subtitles WHERE id = ?1",
                 params![id],
-                |r| {
-                    let def: i64 = r.get(6)?;
-                    Ok(crate::models::Subtitle {
-                        id: r.get(0)?,
-                        owner_id: r.get(1)?,
-                        language: r.get(2)?,
-                        label: r.get(3)?,
-                        format: r.get(4)?,
-                        file_path: r.get(5)?,
-                        is_default: def != 0,
-                        media_id: None,
-                    })
-                },
+                map_subtitle,
             )
             .optional()
     }
@@ -3047,19 +3035,15 @@ impl Database {
             "SELECT id, owner_id, language, label, format, file_path, is_default
              FROM subtitles WHERE owner_id = ?1 ORDER BY is_default DESC, language",
         )?;
-        let rows = stmt.query_map(params![owner_id], |r| {
-            let def: i64 = r.get(6)?;
-            Ok(crate::models::Subtitle {
-                id: r.get(0)?,
-                owner_id: r.get(1)?,
-                language: r.get(2)?,
-                label: r.get(3)?,
-                format: r.get(4)?,
-                file_path: r.get(5)?,
-                is_default: def != 0,
-                media_id: None,
-            })
-        })?;
+        let rows = stmt.query_map(params![owner_id], map_subtitle)?;
+        rows.collect()
+    }
+
+    pub fn list_subtitles(&self) -> Result<Vec<crate::models::Subtitle>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner_id, language, label, format, file_path, is_default FROM subtitles",
+        )?;
+        let rows = stmt.query_map([], map_subtitle)?;
         rows.collect()
     }
 
@@ -3475,6 +3459,19 @@ impl Database {
         }
         Ok(path)
     }
+}
+
+fn map_subtitle(row: &rusqlite::Row) -> Result<crate::models::Subtitle> {
+    Ok(crate::models::Subtitle {
+        id: row.get(0)?,
+        owner_id: row.get(1)?,
+        language: row.get(2)?,
+        label: row.get(3)?,
+        format: row.get(4)?,
+        file_path: row.get(5)?,
+        is_default: row.get::<_, i64>(6)? != 0,
+        media_id: None,
+    })
 }
 
 fn map_clip(row: &rusqlite::Row) -> Result<crate::models::Clip> {

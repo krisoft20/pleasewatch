@@ -238,6 +238,13 @@ async fn main() {
         subs_busy: Mutex::new(std::collections::HashSet::new()),
     });
 
+    if args.get(1).map(String::as_str) == Some("repair-subs") {
+        let only = args.iter().skip(2).find(|a| !a.starts_with("--"));
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        subs::repair_damaged(&state, only.map(String::as_str), dry_run).await;
+        return;
+    }
+
     downloads::load_order(&state).await;
     downloads::spawn_poller(state.clone());
     qbit::spawn_auto_setup(state.clone());

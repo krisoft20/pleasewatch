@@ -37,6 +37,15 @@ const WHISPER_CACHE_DIR: &str = "whisper";
 /// Seconds around a cue in which a spoken word still counts as on screen
 /// (the same PAD as in pw-whisper-sync).
 const ON_SCREEN_PAD: f64 = 0.15;
+/// Share of the target's lines a reference needs, forced subtitles have only a few.
+const MIN_REFERENCE_SHARE: f64 = 0.5;
+const MAX_REFERENCES: usize = 3;
+/// Share of lines a sync may move before the start of the video, room for a recap.
+const MAX_CUT_SHARE: f64 = 0.1;
+/// Most seconds a sync may move a line (the same MAX_SHIFT as in pw-whisper-sync).
+const MAX_SYNC_SHIFT: f64 = 900.0;
+/// Lines at 0:00 from which a stored file counts as damaged by an old sync.
+const DAMAGED_FROM: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubtitleFetchError {
@@ -504,7 +513,7 @@ async fn upload(State(state): State<Arc<AppState>>, mut multipart: Multipart) ->
     }
 
     let sub_id = uuid::Uuid::new_v4().to_string();
-    let upload_dir = std::path::Path::new(&state.media_root).join("uploads");
+    let upload_dir = upload_dir(&state);
     if let Err(e) = std::fs::create_dir_all(&upload_dir) {
         crate::pe!("[subs] mkdir uploads: {e}");
         return (StatusCode::INTERNAL_SERVER_ERROR, "mkdir failed").into_response();
@@ -890,6 +899,11 @@ async fn run_sync_tool(state: &Arc<AppState>, id: &str, tool: SyncTool) -> Respo
             .into_response();
     }
 
+    if !accept_sync(&input_for_tool, &tmp) {
+        drop_tmps(&[&tmp]);
+        return (StatusCode::UNPROCESSABLE_ENTITY, "sync result refused").into_response();
+    }
+
     let final_dest = abs_sub.clone();
 
     if dest_ext == "srt" {
@@ -993,6 +1007,15 @@ struct WyzieEntry {
     hearing_impaired: bool,
 }
 
+/// What the subtitle search needs to know about a video.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    owner_id: &'a str,
+    tmdb_id: i64,
+    season: Option<i32>,
+    episode: Option<i32>,
+}
+
 pub async fn auto_fetch_for_owner(
     state: &Arc<AppState>,
     owner_id: &str,
@@ -1007,138 +1030,239 @@ pub async fn auto_fetch_for_owner(
         return 0;
     }
 
-    let upload_dir = std::path::Path::new(&state.media_root).join("uploads");
-    if let Err(e) = std::fs::create_dir_all(&upload_dir) {
-        crate::pe!("[subs] auto-fetch mkdir: {e}");
-        return 0;
-    }
-
     let existing = {
         let db = state.db.lock().await;
         db.list_subtitles_for_owner(owner_id).unwrap_or_default()
     };
     let already_have = |lang: &str| existing.iter().any(|s| s.language == lang);
 
+    let video = Wanted {
+        owner_id,
+        tmdb_id,
+        season,
+        episode,
+    };
     let mut saved = 0usize;
     for (i, lang) in langs.iter().enumerate() {
         if already_have(lang) {
             continue;
         }
-
-        let mut entries: Vec<WyzieEntry> =
-            match wyzie_search(&keys, tmdb_id, season, episode, lang).await {
-                Some(v) => v,
-                None => continue,
-            };
-        entries.sort_by_key(|e| -e.download_count.unwrap_or(0));
-        let candidates: Vec<WyzieEntry> = entries
-            .iter()
-            .filter(|e| !e.hearing_impaired)
-            .chain(entries.iter().filter(|e| e.hearing_impaired))
-            .take(5)
-            .cloned()
-            .collect();
-        if candidates.is_empty() {
-            crate::pi!("[subs] auto-fetch {lang}: no entries for tmdb={tmdb_id}");
-            continue;
-        }
-
-        let mut got: Option<(Vec<u8>, WyzieEntry)> = None;
-        for (cand_idx, pick) in candidates.iter().enumerate() {
-            let fetch_url = rewrite_wyzie_encoding(&pick.url, lang);
-            match tokio::time::timeout(
-                SUBTITLE_REQUEST_TIMEOUT,
-                fetch_public_subtitle_once(&fetch_url),
-            )
+        if fetch_language(state, &keys, video, lang, i == 0)
             .await
-            {
-                Ok(Ok(fetched)) => {
-                    let status = fetched.status;
-                    if !status.is_success() {
-                        crate::pe!(
-                            "[subs] auto-fetch {lang} cand {cand_idx}: HTTP {status}, trying next"
-                        );
-                        continue;
-                    }
-                    if fetched.bytes.is_empty() {
-                        crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: empty body");
-                        continue;
-                    }
-                    got = Some((fetched.bytes, pick.clone()));
-                    break;
-                }
-                Ok(Err(e)) => {
-                    crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: {}", e.label());
-                    continue;
-                }
-                Err(_) => {
-                    crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: timed out");
-                    continue;
-                }
-            }
+            .is_some()
+        {
+            saved += 1;
         }
-        let (bytes, pick) = match got {
-            Some(v) => v,
-            None => {
-                crate::pe!(
-                    "[subs] auto-fetch {lang}: all {} candidates failed",
-                    candidates.len()
-                );
-                continue;
-            }
-        };
-
-        let raw_fmt = pick
-            .format
-            .as_deref()
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| matches!(s.as_str(), "srt" | "vtt" | "ass" | "ssa"))
-            .unwrap_or_else(|| "srt".into());
-
-        let sub_id = uuid::Uuid::new_v4().to_string();
-        let staging = upload_dir.join(format!("{sub_id}.in.{raw_fmt}"));
-        if std::fs::write(&staging, &bytes).is_err() {
-            continue;
-        }
-
-        let dest = upload_dir.join(format!("{sub_id}.vtt"));
-        let ok = crate::ffmpeg::convert_sub(&staging, &dest, lang);
-        let _ = std::fs::remove_file(&staging);
-        if !ok {
-            continue;
-        }
-
-        let sub = crate::models::Subtitle {
-            id: sub_id,
-            owner_id: owner_id.to_string(),
-            language: (*lang).into(),
-            label: match pick.source.as_deref().and_then(wyzie_source_name) {
-                Some(src) => format!("{} (auto, {src})", lang_label(lang)),
-                None => format!("{} (auto)", lang_label(lang)),
-            },
-            format: "vtt".into(),
-            file_path: dest.to_string_lossy().into_owned(),
-            is_default: i == 0,
-            media_id: None,
-        };
-        let db = state.db.lock().await;
-        if let Err(e) = db.create_subtitle(&sub) {
-            crate::pe!("[subs] auto-fetch db: {e}");
-            let _ = std::fs::remove_file(&dest);
-            continue;
-        }
-        drop(db);
-        crate::pi!("[subs] auto-fetched {lang} for owner={owner_id}");
-
-        let synced = sync_fetched(state, owner_id, &dest, lang, true).await;
-        if synced {
-            crate::pi!("[subs] {lang} synced ok");
-        } else {
-            crate::pe!("[subs] {lang} sync skipped/failed, keeping unsynced");
-        }
-        saved += 1;
     }
     saved
+}
+
+/// Fetches, saves and syncs the most downloaded subtitles in `lang`.
+async fn fetch_language(
+    state: &Arc<AppState>,
+    keys: &[String],
+    video: Wanted<'_>,
+    lang: &str,
+    is_default: bool,
+) -> Option<crate::models::Subtitle> {
+    let upload_dir = upload_dir(state);
+    if let Err(e) = std::fs::create_dir_all(&upload_dir) {
+        crate::pe!("[subs] auto-fetch mkdir: {e}");
+        return None;
+    }
+
+    let mut entries: Vec<WyzieEntry> =
+        match wyzie_search(keys, video.tmdb_id, video.season, video.episode, lang).await {
+            Some(v) => v,
+            None => return None,
+        };
+    entries.sort_by_key(|e| -e.download_count.unwrap_or(0));
+    let candidates: Vec<WyzieEntry> = entries
+        .iter()
+        .filter(|e| !e.hearing_impaired)
+        .chain(entries.iter().filter(|e| e.hearing_impaired))
+        .take(5)
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        crate::pi!(
+            "[subs] auto-fetch {lang}: no entries for tmdb={}",
+            video.tmdb_id
+        );
+        return None;
+    }
+
+    let mut got: Option<(Vec<u8>, WyzieEntry)> = None;
+    for (cand_idx, pick) in candidates.iter().enumerate() {
+        let fetch_url = rewrite_wyzie_encoding(&pick.url, lang);
+        match tokio::time::timeout(
+            SUBTITLE_REQUEST_TIMEOUT,
+            fetch_public_subtitle_once(&fetch_url),
+        )
+        .await
+        {
+            Ok(Ok(fetched)) => {
+                let status = fetched.status;
+                if !status.is_success() {
+                    crate::pe!(
+                        "[subs] auto-fetch {lang} cand {cand_idx}: HTTP {status}, trying next"
+                    );
+                    continue;
+                }
+                if fetched.bytes.is_empty() {
+                    crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: empty body");
+                    continue;
+                }
+                got = Some((fetched.bytes, pick.clone()));
+                break;
+            }
+            Ok(Err(e)) => {
+                crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: {}", e.label());
+                continue;
+            }
+            Err(_) => {
+                crate::pe!("[subs] auto-fetch {lang} cand {cand_idx}: timed out");
+                continue;
+            }
+        }
+    }
+    let (bytes, pick) = match got {
+        Some(v) => v,
+        None => {
+            crate::pe!(
+                "[subs] auto-fetch {lang}: all {} candidates failed",
+                candidates.len()
+            );
+            return None;
+        }
+    };
+
+    let raw_fmt = pick
+        .format
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "srt" | "vtt" | "ass" | "ssa"))
+        .unwrap_or_else(|| "srt".into());
+
+    let sub_id = uuid::Uuid::new_v4().to_string();
+    let staging = upload_dir.join(format!("{sub_id}.in.{raw_fmt}"));
+    if std::fs::write(&staging, &bytes).is_err() {
+        return None;
+    }
+
+    let dest = upload_dir.join(format!("{sub_id}.vtt"));
+    let ok = crate::ffmpeg::convert_sub(&staging, &dest, lang);
+    let _ = std::fs::remove_file(&staging);
+    if !ok {
+        return None;
+    }
+
+    let sub = crate::models::Subtitle {
+        id: sub_id,
+        owner_id: video.owner_id.to_string(),
+        language: lang.into(),
+        label: match pick.source.as_deref().and_then(wyzie_source_name) {
+            Some(src) => format!("{} (auto, {src})", lang_label(lang)),
+            None => format!("{} (auto)", lang_label(lang)),
+        },
+        format: "vtt".into(),
+        file_path: dest.to_string_lossy().into_owned(),
+        is_default,
+        media_id: None,
+    };
+    let db = state.db.lock().await;
+    if let Err(e) = db.create_subtitle(&sub) {
+        crate::pe!("[subs] auto-fetch db: {e}");
+        let _ = std::fs::remove_file(&dest);
+        return None;
+    }
+    drop(db);
+    crate::pi!("[subs] auto-fetched {lang} for owner={}", video.owner_id);
+
+    let synced = sync_fetched(state, video.owner_id, &dest, lang, true).await;
+    if synced {
+        crate::pi!("[subs] {lang} synced ok");
+    } else {
+        crate::pe!("[subs] {lang} sync skipped/failed, keeping unsynced");
+    }
+    Some(sub)
+}
+
+/// Replaces stored files with the lines piled up at the start by an old sync.
+/// The damaged ones are removed only after a new file is in place.
+/// `only` narrows the run to titles starting with the given text.
+pub async fn repair_damaged(state: &Arc<AppState>, only: Option<&str>, dry_run: bool) {
+    let stored = state.db.lock().await.list_subtitles();
+    let stored = match stored {
+        Ok(v) => v,
+        Err(e) => {
+            crate::pe!("[repair] list: {e}");
+            return;
+        }
+    };
+    let mut damaged: std::collections::BTreeMap<(String, String), Vec<crate::models::Subtitle>> =
+        Default::default();
+    let uploads = upload_dir(state);
+    for sub in stored {
+        let path = absolutise(&state.media_root, &sub.file_path);
+        if path.starts_with(&uploads) && is_damaged(&path) {
+            let key = (sub.owner_id.clone(), sub.language.clone());
+            damaged.entry(key).or_default().push(sub);
+        }
+    }
+
+    let keys = state.wyzie_keys_rotated().await;
+    let (mut all, mut done) = (0, 0);
+    for ((owner_id, lang), old) in damaged {
+        let Some((title, video)) = wanted(state, &owner_id).await else {
+            crate::pe!("[repair] {owner_id}: no video or no tmdb id");
+            continue;
+        };
+        if only.is_some_and(|t| !title.starts_with(t)) {
+            continue;
+        }
+        all += 1;
+        crate::pi!("[repair] {title} {lang}: {} damaged", old.len());
+        if dry_run {
+            continue;
+        }
+        let is_default = old.iter().any(|s| s.is_default);
+        if fetch_language(state, &keys, video, &lang, is_default)
+            .await
+            .is_none()
+        {
+            crate::pe!("[repair] {title} {lang}: nothing new, old file kept");
+            continue;
+        }
+        for sub in &old {
+            match state.db.lock().await.delete_subtitle(&sub.id) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(absolutise(&state.media_root, &sub.file_path));
+                }
+                Err(e) => crate::pe!("[repair] delete {}: {e}", sub.id),
+            }
+        }
+        done += 1;
+    }
+    crate::pi!("[repair] {done} of {all} replaced");
+}
+
+async fn wanted<'a>(state: &AppState, owner_id: &'a str) -> Option<(String, Wanted<'a>)> {
+    let db = state.db.lock().await;
+    let episode = db.find_episode_by_id(owner_id).ok().flatten();
+    let media_id = episode.as_ref().map_or(owner_id, |e| &e.media_id);
+    let media = db.find_media_by_id(media_id).ok().flatten()?;
+    let title = match &episode {
+        Some(e) => format!("{} S{:02}E{:02}", media.title, e.season, e.episode),
+        None => media.title,
+    };
+    let video = Wanted {
+        owner_id,
+        tmdb_id: media.tmdb_id?,
+        season: episode.as_ref().map(|e| e.season),
+        episode: episode.as_ref().map(|e| e.episode),
+    };
+    Some((title, video))
 }
 
 async fn sync_fetched(
@@ -1149,12 +1273,12 @@ async fn sync_fetched(
     transcribe: bool,
 ) -> bool {
     // 1. subtitles that came with the video (or were uploaded) have its timing
-    if let Some(reference) = pick_reference(state, owner_id, fetched).await {
+    for reference in own_references(state, owner_id, fetched).await {
         crate::pi!("[sync] {lang} via alass against {}", reference.display());
         if alass_checked(&reference, fetched, &whisper_cache(state, owner_id)).await {
             return true;
         }
-        crate::pe!("[sync] alass failed, trying the audio");
+        crate::pe!("[sync] alass failed against this reference");
     }
 
     let video = match resolve_video(state, owner_id).await {
@@ -1284,7 +1408,6 @@ async fn run_whisper(
         crate::ffmpeg::throttled(cmd)
     })
     .await;
-    let _ = std::fs::remove_file(&tmp_in);
 
     let outcome = match &result {
         Ok(Ok(o)) => {
@@ -1313,9 +1436,15 @@ async fn run_whisper(
         }
     };
     let outcome = match outcome {
-        Whisper::Synced if !crate::ffmpeg::convert_sub(&tmp_out, target, "und") => Whisper::Failed,
+        Whisper::Synced
+            if !accept_sync(&tmp_in, &tmp_out)
+                || !crate::ffmpeg::convert_sub(&tmp_out, target, "und") =>
+        {
+            Whisper::Failed
+        }
         o => o,
     };
+    let _ = std::fs::remove_file(&tmp_in);
     let _ = std::fs::remove_file(&tmp_out);
     outcome
 }
@@ -1351,6 +1480,9 @@ async fn spoken_reference(
             continue;
         }
         let abs = absolutise(&state.media_root, &s.file_path);
+        if !full_enough(&abs, exclude) {
+            continue;
+        }
         let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
         let copy = exclude.with_extension(format!("spoken.{ext}"));
         if std::fs::copy(&abs, &copy).is_err() {
@@ -1367,41 +1499,56 @@ async fn spoken_reference(
     None
 }
 
-/// A subtitle with the video's own timing: one that came with it or was uploaded,
-/// not one fetched or translated here.
-async fn pick_reference(
+/// Complete subtitles with the video's own timing, tracks from the file before uploads.
+async fn own_references(
     state: &Arc<AppState>,
     owner_id: &str,
-    exclude: &std::path::Path,
-) -> Option<std::path::PathBuf> {
-    let exclude_str = exclude.to_string_lossy().into_owned();
+    target: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
     let subs = {
         let db = state.db.lock().await;
-        db.list_subtitles_for_owner(owner_id).ok()?
+        db.list_subtitles_for_owner(owner_id).unwrap_or_default()
     };
-    for s in subs {
-        if is_fetched_label(&s.label) {
-            continue;
-        }
-        if s.file_path == exclude_str {
-            continue;
-        }
-        let abs = absolutise(&state.media_root, &s.file_path);
-        if abs.exists() {
-            return Some(abs);
+    let uploads = upload_dir(state);
+    let mut own: Vec<std::path::PathBuf> = subs
+        .iter()
+        .filter(|s| !is_fetched_label(&s.label))
+        .map(|s| absolutise(&state.media_root, &s.file_path))
+        .filter(|p| p != target && full_enough(p, target) && !is_damaged(p))
+        .collect();
+    own.sort_by_key(|p| p.starts_with(&uploads));
+    own.truncate(MAX_REFERENCES);
+    own
+}
+
+fn full_enough(reference: &std::path::Path, target: &std::path::Path) -> bool {
+    let lines = |p| std::fs::read_to_string(p).map_or(0, |t| spoken_lines(&t)) as f64;
+    lines(reference) >= (lines(target) * MIN_REFERENCE_SHARE).max(1.0)
+}
+
+/// Cues with at least one letter in the text, the rest is lost on conversion.
+fn spoken_lines(text: &str) -> usize {
+    let mut count = 0;
+    let mut waiting = false;
+    for line in text.lines() {
+        if line.contains("-->") {
+            waiting = true;
+        } else if waiting && line.chars().any(char::is_alphabetic) {
+            waiting = false;
+            count += 1;
         }
     }
-    None
+    count
+}
+
+fn upload_dir(state: &AppState) -> std::path::PathBuf {
+    std::path::Path::new(&state.media_root).join("uploads")
 }
 
 /// "English (auto)", "Polish (auto, OpenSubtitles)" and "Polish (AI)" were fetched
 /// or translated here, so their timing is only as good as the sync that ran on them.
 fn is_fetched_label(label: &str) -> bool {
     label.contains("(auto") || label.contains("(AI)")
-}
-
-async fn run_alass(reference: &std::path::Path, target: &std::path::Path) -> bool {
-    run_alass_with(reference, target, true).await
 }
 
 /// alass to a subtitle reference, checked against the transcript when there is one.
@@ -1415,7 +1562,8 @@ async fn alass_checked(
     words: &std::path::Path,
 ) -> bool {
     let Some(heard) = heard_times(words) else {
-        return run_alass(reference, target).await;
+        return run_alass_with(reference, target, true).await
+            || run_alass_with(reference, target, false).await;
     };
     let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
     let before = word_coverage(target, &heard);
@@ -1498,6 +1646,67 @@ fn coverage_of(cues: &[(f64, f64)], heard: &[f64]) -> f64 {
     on as f64 / heard.len() as f64
 }
 
+/// Refuses a result with misplaced lines, a few cut off at the start are taken out.
+fn accept_sync(before: &std::path::Path, after: &std::path::Path) -> bool {
+    let (Ok(old), Ok(new)) = (
+        std::fs::read_to_string(before),
+        std::fs::read_to_string(after),
+    ) else {
+        return false;
+    };
+    match checked_sync(&old, &new) {
+        Ok(None) => true,
+        Ok(Some(trimmed)) => std::fs::write(after, trimmed).is_ok(),
+        Err(why) => {
+            crate::pe!("[sync] result refused: {why}");
+            false
+        }
+    }
+}
+
+/// The new text without the lines cut off at the start, None when nothing was cut.
+fn checked_sync(old: &str, new: &str) -> Result<Option<String>, String> {
+    let (was, now) = (cue_times(old), cue_times(new));
+    if now.is_empty() {
+        return Err("no lines".into());
+    }
+    let cut = at_start(&now).saturating_sub(at_start(&was));
+    if cut as f64 > now.len() as f64 * MAX_CUT_SHARE {
+        return Err(format!("{cut}/{} lines before the start", now.len()));
+    }
+    let starts = |cues: &[(f64, f64)]| {
+        let mut t: Vec<f64> = cues.iter().map(|c| c.0).collect();
+        t.sort_by(f64::total_cmp);
+        t
+    };
+    let furthest = starts(&was)
+        .iter()
+        .zip(starts(&now))
+        .map(|(a, b)| (b - a).abs())
+        .fold(0.0, f64::max);
+    if was.len() == now.len() && furthest > MAX_SYNC_SHIFT {
+        return Err(format!("lines moved by {furthest:.0}s"));
+    }
+    // a single line can really start at zero
+    if cut < 2 {
+        return Ok(None);
+    }
+    let new = new.replace("\r\n", "\n");
+    let kept: Vec<&str> = new
+        .split("\n\n")
+        .filter(|block| at_start(&cue_times(block)) == 0)
+        .collect();
+    Ok(Some(kept.join("\n\n")))
+}
+
+fn is_damaged(file: &std::path::Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|t| at_start(&cue_times(&t)) > DAMAGED_FROM)
+}
+
+fn at_start(cues: &[(f64, f64)]) -> usize {
+    cues.iter().filter(|c| c.0 == 0.0).count()
+}
+
 /// Start and end of every cue in an SRT or WebVTT file.
 fn cue_times(text: &str) -> Vec<(f64, f64)> {
     fn secs(s: &str) -> Option<f64> {
@@ -1565,7 +1774,6 @@ async fn run_alass_with(
     })
     .await;
 
-    let _ = std::fs::remove_file(&tmp_in);
     if is_sub {
         let _ = std::fs::remove_file(&ref_srt);
     }
@@ -1594,7 +1802,9 @@ async fn run_alass_with(
     }
 
     let ok = matches!(&result, Ok(Ok(o)) if o.status.success())
+        && accept_sync(&tmp_in, &tmp_out)
         && crate::ffmpeg::convert_sub(&tmp_out, target, "und");
+    let _ = std::fs::remove_file(&tmp_in);
     let _ = std::fs::remove_file(&tmp_out);
     ok
 }
@@ -1620,8 +1830,6 @@ async fn run_ffsubsync(video: &std::path::Path, target: &std::path::Path) -> boo
     })
     .await;
 
-    let _ = std::fs::remove_file(&tmp_in);
-
     if let Ok(Ok(o)) = &result {
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             if !line.trim().is_empty() {
@@ -1641,7 +1849,9 @@ async fn run_ffsubsync(video: &std::path::Path, target: &std::path::Path) -> boo
     }
 
     let ok = matches!(&result, Ok(Ok(o)) if o.status.success())
+        && accept_sync(&tmp_in, &tmp_out)
         && crate::ffmpeg::convert_sub(&tmp_out, target, "und");
+    let _ = std::fs::remove_file(&tmp_in);
     let _ = std::fs::remove_file(&tmp_out);
     ok
 }
@@ -1978,7 +2188,7 @@ async fn ai_translate(
         return (StatusCode::BAD_GATEWAY, msg).into_response();
     }
 
-    let upload_dir = std::path::Path::new(&state.media_root).join("uploads");
+    let upload_dir = upload_dir(&state);
     let _ = std::fs::create_dir_all(&upload_dir);
 
     let sub_id = uuid::Uuid::new_v4().to_string();
@@ -2208,7 +2418,7 @@ async fn fetch_from_url(
     let label = pretty_label(&language, body.label.as_deref().unwrap_or(""));
 
     let sub_id = uuid::Uuid::new_v4().to_string();
-    let upload_dir = std::path::Path::new(&state.media_root).join("uploads");
+    let upload_dir = upload_dir(&state);
     if let Err(e) = std::fs::create_dir_all(&upload_dir) {
         crate::pe!("[subs] fetch mkdir: {e}");
         return (StatusCode::INTERNAL_SERVER_ERROR, "mkdir failed").into_response();
@@ -2307,6 +2517,67 @@ Yo
 Looking
 ";
         assert_eq!(cue_times(vtt), vec![(12.68, 15.412)]);
+    }
+
+    /// SRT with a line every ten seconds, moved by `shift` and cut at zero as alass does.
+    fn srt(lines: usize, shift: f64) -> String {
+        let time = |t: f64| {
+            let ms = (t.max(0.0) * 1000.0).round() as u64;
+            let (s, ms) = (ms / 1000, ms % 1000);
+            format!("{:02}:{:02}:{:02},{ms:03}", s / 3600, s / 60 % 60, s % 60)
+        };
+        (0..lines)
+            .map(|i| {
+                let from = 5.0 + i as f64 * 10.0 + shift;
+                let (a, b) = (time(from), time(from.max(0.0) + 2.0));
+                format!("{}\n{a} --> {b}\nline {i}\n\n", i + 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sync_results_with_misplaced_lines_are_refused() {
+        let old = srt(100, 0.0);
+        assert_eq!(checked_sync(&old, &srt(100, -2.0)), Ok(None));
+        assert_eq!(checked_sync(&old, &srt(100, 40.0)), Ok(None));
+        // most of the film before the start, too far, empty
+        assert!(checked_sync(&old, &srt(100, -900.0)).is_err());
+        assert!(checked_sync(&old, &srt(100, 2700.0)).is_err());
+        assert!(checked_sync(&old, "").is_err());
+    }
+
+    #[test]
+    fn a_recap_missing_in_the_video_is_cut_off() {
+        for end in ["\n", "\r\n"] {
+            let new = srt(100, -42.0).replace('\n', end);
+            let cut = checked_sync(&srt(100, 0.0), &new).unwrap().unwrap();
+            assert_eq!(at_start(&cue_times(&cut)), 0);
+            assert_eq!(cue_times(&cut).len(), 96);
+            assert!(!cut.contains("line 3\n") && cut.contains("line 4\n"));
+        }
+    }
+
+    #[test]
+    fn references_need_enough_readable_lines() {
+        let dir = std::env::temp_dir().join(format!("pw-ref-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let target = file("target.srt", srt(100, 0.0));
+        let full = file("full.srt", srt(60, 0.0));
+        let forced = file("forced.srt", srt(5, 0.0));
+        let unreadable = file("unreadable.srt", srt(100, 0.0).replace("line", " , "));
+        let japanese = file("japanese.srt", srt(100, 0.0).replace("line", "行"));
+        let damaged = file("damaged.srt", srt(100, -300.0));
+        let ok = [&full, &forced, &unreadable, &japanese].map(|r| full_enough(r, &target));
+        let found = [&full, &damaged].map(|p| is_damaged(p));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(ok, [true, false, false, true]);
+        assert_eq!(found, [false, true]);
     }
 
     #[test]
