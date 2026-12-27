@@ -193,7 +193,7 @@
 <div class="pw-topbar">
     <div class="pw-topbar-inner">
         {#if back}
-            <button class="pw-sq" onclick={goBack} aria-label={t('nav.back')} title={t('nav.back')}>
+            <button class="pw-sq pw-back" onclick={goBack} aria-label={t('nav.back')} title={t('nav.back')}>
                 <Icon name="chevron-left" class="w-4 h-4" strokeWidth={2.2} />
             </button>
         {/if}
@@ -236,9 +236,9 @@
                                             <p class="pw-search-result-title">{g.label}</p>
                                             {#if meta}<p class="pw-search-result-desc">{meta}</p>{/if}
                                             <div class="pw-search-result-tags">
-                                                <span class="pw-search-result-kind" class:pw-live-kind={isLive}
-                                                    >{t(isLive ? 'live.status.live' : 'live.status.soon')}</span
-                                                >
+                                                <span class="pw-search-result-kind" class:pw-live-kind={isLive}>
+                                                    {t(isLive ? 'live.status.live' : 'live.status.soon')}
+                                                </span>
                                                 <span class="pw-search-result-year">{g.league}</span>
                                             </div>
                                         </div>
@@ -320,17 +320,18 @@
                                         {/if}
                                         <div class="pw-search-result-tags">
                                             {#if r.kind === 'series'}
-                                                <span class="pw-search-result-kind pw-search-kind-series"
-                                                    >{t('search.kind.series')}</span
-                                                >
-                                                {#if r.series_count}<span class="pw-search-result-year"
-                                                        >{plural('books.author.works_count', r.series_count)}</span
-                                                    >{/if}
+                                                <span class="pw-search-result-kind pw-search-kind-series">
+                                                    {t('search.kind.series')}
+                                                </span>
+                                                {#if r.series_count}<span class="pw-search-result-year">
+                                                        {plural('books.author.works_count', r.series_count)}
+                                                    </span>{/if}
                                             {:else}
                                                 <span class="pw-search-result-kind">{t('search.kind.book')}</span>
                                                 {#if r.year}<span class="pw-search-result-year">{r.year}</span>{/if}
-                                                {#if r.language}<span class="pw-search-result-year">{r.language}</span
-                                                    >{/if}
+                                                {#if r.language}<span class="pw-search-result-year">
+                                                        {r.language}
+                                                    </span>{/if}
                                                 {#if r.in_library}
                                                     <span class="pw-search-result-owned-pill">
                                                         <svg
@@ -342,8 +343,9 @@
                                                             stroke-width="3"
                                                             stroke-linecap="round"
                                                             stroke-linejoin="round"
-                                                            ><polyline points="20 6 9 17 4 12" /></svg
                                                         >
+                                                            <polyline points="20 6 9 17 4 12" />
+                                                        </svg>
                                                         {t('media.in_library')}
                                                     </span>
                                                 {/if}
@@ -370,16 +372,18 @@
                                             <p class="pw-search-result-desc">{r.overview}</p>
                                         {/if}
                                         <div class="pw-search-result-tags">
-                                            <span class="pw-search-result-kind"
-                                                >{t(`collection.kind.${r.media_type === 'tv' ? 'tv' : 'movie'}`)}</span
-                                            >
+                                            <span class="pw-search-result-kind">
+                                                {t(`collection.kind.${r.media_type === 'tv' ? 'tv' : 'movie'}`)}
+                                            </span>
                                             {#if r.year}<span class="pw-search-result-year">{r.year}</span>{/if}
-                                            {#if r.vote_average}<span class="pw-search-result-rating"
-                                                    >★ {r.vote_average.toFixed(1)}</span
-                                                >{/if}
+                                            {#if r.vote_average}<span class="pw-search-result-rating">
+                                                    ★ {r.vote_average.toFixed(1)}
+                                                </span>{/if}
                                             {#if library.has(r.media_type, r.tmdb_id)}<span
-                                                    class="pw-search-result-inlib">{t('media.in_library')}</span
-                                                >{/if}
+                                                    class="pw-search-result-inlib"
+                                                >
+                                                    {t('media.in_library')}
+                                                </span>{/if}
                                         </div>
                                     </div>
                                 </button>

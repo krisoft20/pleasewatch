@@ -946,6 +946,18 @@ select {
 .pw-app:not(.has-side) .pw-topbar-inner {
     gap: 6px;
 }
+/* Bare arrow in line with the page edge, touch area as large as other buttons */
+.pw-app:not(.has-side) .pw-back {
+    justify-items: start;
+    margin-inline: calc(-1 * var(--pw-gutter)) -6px;
+    padding-left: 8px;
+    background: none;
+    color: var(--pw-fg);
+}
+.pw-app:not(.has-side) .pw-back > svg {
+    width: 20px;
+    height: 20px;
+}
 .pw-app:not(.has-side) .pw-tab {
     min-width: 38px;
     padding: 0 9px;
