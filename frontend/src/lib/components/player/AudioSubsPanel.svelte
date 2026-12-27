@@ -68,6 +68,8 @@
         onAiTranslate,
         onUpload,
         onOpenFile,
+        evenSound = null,
+        onEvenSound = () => {},
         learnAvailable = false,
         learnReady = false,
         learnMode = false,
@@ -107,6 +109,9 @@
         onAiTranslate: () => void;
         onUpload: () => void;
         onOpenFile: () => void;
+        /** null where the browser cannot do it */
+        evenSound?: boolean | null;
+        onEvenSound?: () => void;
         /** a subtitle track is in a language that can be learned */
         learnAvailable?: boolean;
         /** the selected main track is in such a language */
@@ -253,16 +258,27 @@
 {/snippet}
 
 {#snippet tracks()}
-    {#if audioTracks.length > 1}
+    {#if audioTracks.length > 1 || evenSound !== null}
         <section class="pw-opt-group" style:--tone="var(--pw-group)">
             <h3><i><Icon name="headphones" class="w-[18px] h-[18px]" /></i>{t('player.audio')}</h3>
-            {#each audioTracks as track, idx (idx)}
-                <PickRow
-                    label={trackLabel(track.label, track.language, t('player.audio_n', { n: idx + 1 }))}
-                    picked={selectedAudioIndex === idx}
-                    onPick={() => onSelectAudio(idx)}
+            {#if audioTracks.length > 1}
+                {#each audioTracks as track, idx (idx)}
+                    <PickRow
+                        label={trackLabel(track.label, track.language, t('player.audio_n', { n: idx + 1 }))}
+                        picked={selectedAudioIndex === idx}
+                        onPick={() => onSelectAudio(idx)}
+                    />
+                {/each}
+            {/if}
+            {#if evenSound !== null}
+                <ToggleRow
+                    icon="volume-high"
+                    label={t('player.even_sound')}
+                    desc={t('player.even_sound_desc')}
+                    value={evenSound}
+                    onChange={onEvenSound}
                 />
-            {/each}
+            {/if}
         </section>
     {/if}
     <section class="pw-opt-group" style:--tone="var(--pw-loading)">

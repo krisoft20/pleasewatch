@@ -6,6 +6,7 @@
     import { t } from '#lib/i18n.svelte.ts';
     import { titleHref } from '#lib/mediaKind.ts';
     import { percent, watchHref } from '#lib/resume.ts';
+    import { spoilers } from '#lib/spoilers.svelte.ts';
 
     /** Titles in progress. The ones with a saved position open the player. */
     let { items, positions }: { items: CollectionItem[]; positions: ContinueItem[] } = $props();
@@ -43,7 +44,7 @@
     <h2 class="pw-h2">{t('collection.watching')}<span class="pw-count">{items.length}</span></h2>
     <div class="tiles">
         {#each cards as { item, saved }, i (collectionKey(item))}
-            {@const picture = item.backdrop_url ?? saved?.episode_still_url ?? item.poster_url}
+            {@const picture = item.backdrop_url ?? spoilers.still(saved) ?? item.poster_url}
             <a
                 class="tile {sizes[i] ?? 'one'}"
                 style:--i={i}

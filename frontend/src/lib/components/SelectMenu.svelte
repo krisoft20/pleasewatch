@@ -5,11 +5,14 @@
     let {
         value = $bindable(),
         options,
-        label
+        label,
+        fill = false
     }: {
         value: T;
-        options: { value: T; label: string }[];
+        options: { value: T; label: string; note?: string; done?: boolean }[];
         label: string;
+        /** Takes the free part of a row, with the list opened from the left edge. */
+        fill?: boolean;
     } = $props();
 
     let open = $state(false);
@@ -55,8 +58,12 @@
     }
 </script>
 
+{#snippet note(option: (typeof options)[number] | undefined)}
+    {#if option?.note}<small class:done={option.done}>{option.note}</small>{/if}
+{/snippet}
+
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="select" bind:this={root} {onkeydown} use:clickOutside={() => close()}>
+<div class="select" class:fill bind:this={root} {onkeydown} use:clickOutside={() => close()}>
     <button
         bind:this={button}
         class="open"
@@ -65,15 +72,21 @@
         aria-label="{label}: {current?.label}"
         onclick={() => (open = !open)}
     >
-        {current?.label}
+        <span class="value">
+            <span class="name">{current?.label}</span>
+            {@render note(current)}
+        </span>
         <Icon name="chevron-down" class="arrow" strokeWidth={2.2} />
     </button>
     {#if open}
         <div class="pw-menu" role="listbox" aria-label={label}>
             {#each options as option (option.value)}
                 <button role="option" aria-selected={option.value === value} onclick={() => choose(option.value)}>
-                    {option.label}
-                    {#if option.value === value}<Icon name="check-alt" class="w-4 h-4" strokeWidth={2.4} />{/if}
+                    <span class="name">{option.label}</span>
+                    {@render note(option)}
+                    <span class="tick">
+                        {#if option.value === value}<Icon name="check-alt" class="w-4 h-4" strokeWidth={2.4} />{/if}
+                    </span>
                 </button>
             {/each}
         </div>
@@ -104,6 +117,34 @@
         background: var(--pw-well, var(--pw-up));
         transition: background var(--pw-fast);
     }
+    /* The note drops to a hidden second line when there is no room next to the name */
+    .value {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0 8px;
+        min-width: 0;
+        height: 1lh;
+        overflow: hidden;
+    }
+    .name {
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .tick {
+        flex: none;
+        width: 16px;
+    }
+    small {
+        color: var(--pw-fg-dim);
+        font-size: 12.5px;
+        font-weight: 450;
+        line-height: inherit;
+    }
+    small.done {
+        color: var(--pw-ok);
+    }
     .open:hover,
     .open[aria-expanded='true'] {
         background: var(--pw-up2);
@@ -120,7 +161,9 @@
     .pw-menu {
         width: max-content;
         min-width: 100%;
+        max-height: min(60dvh, 420px);
         padding: 6px;
+        overflow-y: auto;
         transform-origin: 100% 0;
     }
     [role='option'] {
@@ -139,6 +182,30 @@
     }
     [aria-selected='true'] {
         color: var(--pw-accent);
+    }
+    .fill {
+        flex: 1;
+        min-width: 0;
+        max-width: 260px;
+    }
+    .fill > .open {
+        justify-content: space-between;
+        width: 100%;
+    }
+    .fill > .pw-menu {
+        right: auto;
+        left: 0;
+        max-width: calc(100vw - 2 * var(--pw-gutter));
+        transform-origin: 0 0;
+    }
+    .fill [role='option'] {
+        height: var(--pw-control-h);
+    }
+    .fill .name {
+        margin-right: auto;
+    }
+    .fill .value .name {
+        margin-right: 0;
     }
     .open:focus-visible {
         outline: 2px solid var(--pw-accent);

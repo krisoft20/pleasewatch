@@ -2,6 +2,7 @@
     import type { Snippet } from 'svelte';
     import { t } from '#lib/i18n.svelte.ts';
     import Icon, { type IconName } from './Icon.svelte';
+    import Ring from './Ring.svelte';
 
     let {
         title = '',
@@ -14,7 +15,7 @@
 
 <div class="empty" class:loading role={loading ? 'status' : undefined}>
     {#if loading}
-        <span class="turn"></span>
+        <Ring />
         <p>{t('common.loading')}</p>
     {:else}
         {#if icon}<Icon name={icon} class="w-10 h-10" />{/if}
@@ -52,18 +53,5 @@
         color: var(--pw-fg-dim);
         font-size: 14.5px;
         line-height: 1.5;
-    }
-    .turn {
-        width: 26px;
-        height: 26px;
-        border: 3px solid var(--pw-up3);
-        border-top-color: var(--pw-accent);
-        border-radius: 50%;
-        animation: turn 0.9s linear infinite;
-    }
-    @keyframes turn {
-        to {
-            rotate: 360deg;
-        }
     }
 </style>

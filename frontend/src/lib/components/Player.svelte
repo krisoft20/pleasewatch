@@ -7,8 +7,13 @@
     import { api } from '#lib/api.ts';
     import EpisodeDrawer from './player/EpisodeDrawer.svelte';
     import AudioSubsPanel from './player/AudioSubsPanel.svelte';
+    import PlayerGlow from './player/PlayerGlow.svelte';
+    import PlayerHelp from './player/PlayerHelp.svelte';
     import PlayerSettingsPanel from './player/PlayerSettingsPanel.svelte';
+    import HoldPill from './player/HoldPill.svelte';
     import PlayTime from './player/PlayTime.svelte';
+    import PlayerOpening from './player/PlayerOpening.svelte';
+    import PlayerRing from './player/PlayerRing.svelte';
     import LiveSourcePanel from './player/LiveSourcePanel.svelte';
     import ClipPanel from './player/ClipPanel.svelte';
     import WatchTogetherPanel from './player/WatchTogetherPanel.svelte';
@@ -17,15 +22,36 @@
     import LearnWord from './player/LearnWord.svelte';
     import { learn } from '#lib/learn.svelte.ts';
     import { bcp47Of, englishName, iso1Of } from '#lib/langs.ts';
+    import { canEvenSound, EvenSound } from '#lib/evenSound.ts';
     import { fmtClock } from '#lib/duration.ts';
+    import { prefersReducedMotion } from 'svelte/motion';
     import { i18n, plural, t, UI_LANGS } from '#lib/i18n.svelte.ts';
     import { MOTION } from '#lib/motion.ts';
     import { tellError } from '#lib/notices.svelte.ts';
-    import { fmtDelay, fmtSpeed, HOLD_SPEED, SPEED, type PanelName } from '#lib/player.ts';
+    import {
+        afterBreak,
+        BREAK,
+        FIT_CHOICES,
+        fmtDelay,
+        fmtSpeed,
+        HOLD_CONTROLS_MS,
+        HOLD_SPEED,
+        keep,
+        PINCH,
+        PLAYER_KEYS,
+        REPLAY,
+        SPEED,
+        SPEED_KEY_STEP,
+        SUB_DELAY,
+        VOLUME_STEP,
+        type PanelName
+    } from '#lib/player.ts';
+    import { keyBind, withKey, type PlayerAction } from '#lib/shortcuts.ts';
     import CueBar from './player/CueBar.svelte';
     import CueButton from './player/CueButton.svelte';
 
     import Icon, { type IconName } from './Icon.svelte';
+    import Ring from './Ring.svelte';
 
     import {
         watchTogether,
@@ -115,7 +141,9 @@
     let buffered = $state(0);
     let volume = $state(1);
     let muted = $state(false);
-    let waiting = $state(false);
+    let waiting = $state(true);
+    /** Until the first picture of a film or an episode. */
+    let opening = $state(true);
     let controlsVisible = $state(true);
     let controlsTimer: ReturnType<typeof setTimeout>;
     let isFullscreen = $state(false);
@@ -131,6 +159,9 @@
     /** Level shown over the picture after a key press, when the slider is closed. */
     let volumeNote = $state(false);
     let volumeNoteTimer: ReturnType<typeof setTimeout> | undefined;
+    let glow = $state(localStorage.getItem(PLAYER_KEYS.glow) !== 'false');
+    let glowNote = $state(false);
+    let glowNoteTimer: ReturnType<typeof setTimeout> | undefined;
     let selectedSubIndex = $state(-1);
     let audioTracks = $state<{ id: string; label: string; language: string; codec?: string }[]>([]);
     let selectedAudioIndex = $state(0);
@@ -240,6 +271,8 @@
     function setSpeed(s: number) {
         if (videoEl) {
             videoEl.playbackRate = s;
+            // playbackRate is back at the default after every load
+            videoEl.defaultPlaybackRate = s;
             currentSpeed = s;
         }
     }
@@ -568,6 +601,7 @@
 
         teardownHls();
         dub?.pause();
+        evenSound?.close();
         stopWatchTicks();
         clearInterval(progressInterval);
         clearInterval(nextCountdownTimer);
@@ -606,13 +640,31 @@
 
     let dub: HTMLAudioElement | null = null;
 
+    const evenSoundWorks = canEvenSound();
+    let evenSoundOn = $state(evenSoundWorks && localStorage.getItem(PLAYER_KEYS.evenSound) === 'true');
+    let evenSound: EvenSound | null = null;
+
+    $effect(() => {
+        if (!videoEl || (!evenSoundOn && !evenSound)) return;
+        evenSound ??= new EvenSound(() => sound(volume));
+        evenSound.on = evenSoundOn;
+        evenSound.take(videoEl);
+        if (dub) evenSound.take(dub);
+    });
+
+    function toggleEvenSound() {
+        keep(PLAYER_KEYS.evenSound, (evenSoundOn = !evenSoundOn));
+    }
+
     function sound(v: number) {
+        if (evenSound) evenSound.volume = v;
+        const direct = (el: HTMLMediaElement) => (evenSound?.has(el) ? 1 : v);
         if (videoEl) {
-            videoEl.volume = v;
+            videoEl.volume = direct(videoEl);
             videoEl.muted = muted || !!dub;
         }
         if (dub) {
-            dub.volume = v;
+            dub.volume = direct(dub);
             dub.muted = muted;
         }
     }
@@ -622,6 +674,7 @@
             dub.pause();
             dub.removeAttribute('src');
             dub.load();
+            evenSound?.drop(dub);
             dub = null;
         }
         const v = videoEl;
@@ -631,6 +684,7 @@
             a.playbackRate = v.playbackRate;
             a.addEventListener('loadedmetadata', () => (a.currentTime = v.currentTime), { once: true });
             dub = a;
+            evenSound?.take(a);
             if (!v.paused) a.play().catch(() => {});
         }
         sound(volume);
@@ -703,6 +757,22 @@
     let bufTimer: ReturnType<typeof setTimeout> | undefined;
     let bufSent = false;
 
+    /** Called whenever a picture may be ready again. */
+    /** 0 when playing, or when the place was changed during the break. */
+    let pausedAt = 0;
+
+    function backAfterBreak() {
+        const long = pausedAt > 0 && Date.now() - pausedAt >= BREAK.afterMs;
+        pausedAt = 0;
+        if (long && videoEl && !live && !partyOn) videoEl.currentTime = afterBreak(videoEl.currentTime);
+    }
+
+    function pictureReady() {
+        if (!videoEl || videoEl.seeking || videoEl.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
+        waiting = false;
+        opening = false;
+    }
+
     function stallStart() {
         if (!partyOn || bufTimer) return;
         bufTimer = setTimeout(() => {
@@ -726,6 +796,8 @@
     async function loadStream() {
         if (!videoEl) return;
         teardownHls();
+        waiting = true;
+        opening = true;
         selectedAudioIndex = 0;
         setDub(0);
         if (isHls(src)) {
@@ -923,6 +995,7 @@
     function onTimeUpdate() {
         if (!seeking && videoEl) {
             currentTime = videoEl.currentTime;
+            endReplay();
             const lastChanceThreshold = creditsStart != null ? 10 : 15;
             if (
                 autoNextEpisode &&
@@ -1001,6 +1074,41 @@
         localStorage.setItem('player-fit', fit);
         resetControlsTimer();
     }
+
+    let fitNote = $state<'contain' | 'cover' | null>(null);
+    let fitting = false;
+    let fitNoteTimer: ReturnType<typeof setTimeout> | undefined;
+
+    /** Not saved: the next film starts with the setting. */
+    async function pinchFit(fit: 'contain' | 'cover') {
+        const el = videoEl;
+        if (!el || fitting || videoFit === fit) return;
+        fitting = true;
+        fitNote = fit;
+        clearTimeout(fitNoteTimer);
+        fitNoteTimer = setTimeout(() => (fitNote = null), VOLUME_NOTE_MS);
+        const across = el.clientWidth / el.videoWidth;
+        const down = el.clientHeight / el.videoHeight;
+        const cover = Math.max(across, down) / Math.min(across, down);
+        // The whole picture is scaled both ways, a cropped one would have cut edges
+        const steps = fit === 'cover' ? [1, cover] : [cover, 1];
+        const smooth = videoFit !== 'fill' && Number.isFinite(cover);
+        videoFit = 'contain';
+        await tick();
+        if (smooth) {
+            const move = el.animate(
+                { scale: steps.map(String) },
+                { duration: MOTION.medium, easing: 'ease-out', fill: 'forwards' }
+            );
+            await move.finished.catch(() => {});
+            videoFit = fit;
+            await tick();
+            move.cancel();
+        }
+        videoFit = fit;
+        fitting = false;
+    }
+
     async function startWatchTogether() {
         try {
             const actualMediaId = showMediaId || mediaId;
@@ -1304,8 +1412,10 @@
         clearTimeout(controlsTimer);
     }
 
-    function onContainerMouseMove() {
+    function onContainerMouseMove(e: MouseEvent) {
         if ('ontouchend' in window) return;
+        // no controls for small hand movements during a press or a hold
+        if (!controlsVisible && (e.buttons > 0 || holdSpeedActive)) return;
         resetControlsTimer();
     }
 
@@ -1797,6 +1907,16 @@
     let cueLoadPoller: ReturnType<typeof setInterval>;
 
     function selectSubtitle(index: number) {
+        showSubtitle(index);
+        const label = subtitles[index]?.label;
+        localStorage.setItem('player-sub-label', label ?? '__off__');
+        if (label) keep(PLAYER_KEYS.lastSub, label);
+        if (panel === 'subs') closePanel();
+        resetControlsTimer();
+    }
+
+    function showSubtitle(index: number) {
+        replayUntil = null;
         selectedSubIndex = index;
         if (index >= 0 && index === secondSubIndex) secondSubIndex = -1;
         clearInterval(cueLoadPoller);
@@ -1831,13 +1951,6 @@
                 }, 100);
             }
         }
-        if (index >= 0 && subtitles[index]) {
-            localStorage.setItem('player-sub-label', subtitles[index].label);
-        } else {
-            localStorage.setItem('player-sub-label', '__off__');
-        }
-        if (panel === 'subs') closePanel();
-        resetControlsTimer();
     }
     function triggerNextEpisode() {
         if (showNextOverlay || srcSwitching) return;
@@ -1921,99 +2034,114 @@
         if (document.visibilityState === 'hidden') resetSpaceHold();
     }
 
+    const KEY_RUNS: Record<PlayerAction, () => void> = {
+        space: pressSpace,
+        toggle: togglePlay,
+        back: () => skip(-skipDuration),
+        forward: () => skip(skipDuration),
+        slower: () => adjustSpeed(-SPEED_KEY_STEP),
+        faster: () => adjustSpeed(SPEED_KEY_STEP),
+        frameBack: () => frameStep(false),
+        frameForward: () => frameStep(true),
+        louder: () => stepVolume(VOLUME_STEP),
+        quieter: () => stepVolume(-VOLUME_STEP),
+        mute: () => {
+            toggleMute();
+            noteVolume();
+        },
+        fullscreen: toggleFullscreen,
+        glow: toggleGlow,
+        help: () => togglePanel('help'),
+        close: closeTop,
+        subsLater: () => shiftSubtitles(SUB_DELAY.step),
+        subsEarlier: () => shiftSubtitles(-SUB_DELAY.step),
+        replay: replayWithSubtitles,
+        linePrevious: () => gotoLine(-1),
+        lineAgain: () => gotoLine(0),
+        lineNext: () => gotoLine(1),
+        translation: () => (revealSecond = !revealSecond)
+    };
+    /** Keys that work while the help is open. */
+    const HELP_KEYS: PlayerAction[] = ['help', 'close'];
+
+    function stepVolume(delta: number) {
+        setVolume(volume + delta);
+        noteVolume();
+    }
+
+    function toggleGlow() {
+        keep(PLAYER_KEYS.glow, (glow = !glow));
+        glowNote = true;
+        volumeNote = false;
+        clearTimeout(glowNoteTimer);
+        glowNoteTimer = setTimeout(() => (glowNote = false), VOLUME_NOTE_MS);
+    }
+
+    /** Subtitles of foreign parts only. */
+    const FORCED = /forced/i;
+    /** Subtitles that were off are shown up to this second. */
+    let replayUntil = $state<number | null>(null);
+
+    function replayWithSubtitles() {
+        if (!videoEl) return;
+        const from = videoEl.currentTime;
+        if (selectedSubIndex < 0) {
+            const index = usualSubtitle();
+            if (index >= 0) {
+                showSubtitle(index);
+                replayUntil = from;
+            }
+        }
+        skip(-REPLAY.seconds);
+        showSkipFlash('left', REPLAY.seconds);
+        if (!playing) togglePlay();
+    }
+
+    /** The subtitles picked last, or the first ones in the language of the app, then in English. */
+    function usualSubtitle(): number {
+        const last = subtitles.findIndex((s) => s.label === localStorage.getItem(PLAYER_KEYS.lastSub));
+        if (last >= 0) return last;
+        for (const lang of [iso1Of(i18n.lang), 'en']) {
+            const index = subtitles.findIndex((s) => iso1Of(s.language) === lang && !FORCED.test(s.label));
+            if (index >= 0) return index;
+        }
+        return subtitles.length > 0 ? 0 : -1;
+    }
+
+    function endReplay() {
+        if (replayUntil === null || !videoEl) return;
+        const over = videoEl.currentTime - replayUntil;
+        if (over < 0 || (over < REPLAY.tail && activeCueLines.length > 0)) return;
+        showSubtitle(-1);
+    }
+
+    function pressSpace() {
+        if (spaceHeld) return;
+        spaceHeld = true;
+        clearTimeout(holdSpeedTimer);
+        clearTimeout(singleClickTimer);
+        lastClickTime = 0;
+        holdSpeedTimer = setTimeout(() => startHoldSpeed(), 500);
+    }
+
+    function closeTop() {
+        if (learnWord) learnWord = null;
+        else if (panel) closePanel();
+        else if (isFullscreen) document.exitFullscreen?.();
+    }
+
     function onKeydown(e: KeyboardEvent) {
         if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-
-        switch (e.key) {
-            case ' ':
-                e.preventDefault();
-                e.stopPropagation();
-                if (spaceHeld) return;
-                spaceHeld = true;
-                clearTimeout(holdSpeedTimer);
-                clearTimeout(singleClickTimer);
-                lastClickTime = 0;
-                holdSpeedTimer = setTimeout(() => startHoldSpeed(), 500);
-                return;
-            case 'k':
-                e.preventDefault();
-                togglePlay();
-                break;
-            case 'ArrowLeft':
-            case 'j':
-                e.preventDefault();
-                skip(-skipDuration);
-                break;
-            case 'ArrowRight':
-            case 'l':
-                e.preventDefault();
-                skip(skipDuration);
-                break;
-            case 'ArrowUp':
-                e.preventDefault();
-                setVolume(volume + 0.1);
-                noteVolume();
-                break;
-            case 'ArrowDown':
-                e.preventDefault();
-                setVolume(volume - 0.1);
-                noteVolume();
-                break;
-            case 'f':
-                e.preventDefault();
-                toggleFullscreen();
-                break;
-            case 'm':
-                e.preventDefault();
-                toggleMute();
-                noteVolume();
-                break;
-            case ',':
-                e.preventDefault();
-                frameStep(false);
-                break;
-            case '.':
-                e.preventDefault();
-                frameStep(true);
-                break;
-            case 'z':
-                e.preventDefault();
-                shiftSubtitles(0.1);
-                break;
-            case 'x':
-                e.preventDefault();
-                shiftSubtitles(-0.1);
-                break;
-            case '[':
-                e.preventDefault();
-                adjustSpeed(-0.1);
-                break;
-            case ']':
-                e.preventDefault();
-                adjustSpeed(0.1);
-                break;
-            case 'a':
-            case 's':
-            case 'd':
-                if (!learnOn) break;
-                e.preventDefault();
-                gotoLine(e.key === 'a' ? -1 : e.key === 's' ? 0 : 1);
-                break;
-            case 'r':
-                if (!learnOn) break;
-                e.preventDefault();
-                revealSecond = !revealSecond;
-                break;
-            case 'Escape':
-                if (learnWord) learnWord = null;
-                else if (panel) closePanel();
-                else if (isFullscreen) document.exitFullscreen?.();
-                break;
-        }
+        const bind = keyBind(e);
+        if (!bind || (bind.learnOnly && !learnOn)) return;
+        if (panel === 'help' && !HELP_KEYS.includes(bind.action)) return;
+        if (bind.action !== 'close') e.preventDefault();
+        if (bind.action === 'space') e.stopPropagation();
+        KEY_RUNS[bind.action]();
     }
 
     function onKeyup(e: KeyboardEvent) {
-        if (e.key === ' ') {
+        if (e.key === ' ' && panel !== 'help') {
             e.preventDefault();
             e.stopPropagation();
             if (!spaceHeld) return;
@@ -2036,6 +2164,10 @@
     let skipFlashSide = $state<'left' | 'right'>('right');
     let skipFlashTimer: ReturnType<typeof setTimeout>;
     let holdSpeedActive = $state(false);
+    /** Controls hidden at the start of a hold stay hidden, with a short note instead of the pill. */
+    let holdHidden = $state(false);
+    /** The timeline without the buttons, for the rest of a longer hold. */
+    const barOnly = $derived(holdSpeedActive && !holdHidden && !controlsVisible);
     let holdSpeedTimer: ReturnType<typeof setTimeout>;
     let savedPlaybackRate = 1;
     let holdSpeedUsed = false;
@@ -2088,6 +2220,11 @@
         if (videoEl.paused) videoEl.play();
         savedPlaybackRate = currentSpeed;
         videoEl.playbackRate = HOLD_SPEED;
+        holdHidden = !controlsVisible;
+        if (controlsVisible && !menuOpen) {
+            clearTimeout(controlsTimer);
+            controlsTimer = setTimeout(() => (controlsVisible = false), HOLD_CONTROLS_MS);
+        }
         holdSpeedActive = true;
         holdSpeedUsed = true;
     }
@@ -2100,11 +2237,34 @@
         clearTimeout(holdSpeedTimer);
     }
 
+    /** Distance of two fingers at the start, null without a pinch. */
+    let pinchFrom: number | null = null;
+
+    function fingerGap({ touches: [a, b] }: TouchEvent) {
+        return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    }
+
+    function onContainerTouchMove(e: TouchEvent) {
+        if (!pinchFrom || e.touches.length !== 2) return;
+        const change = fingerGap(e) / pinchFrom;
+        if (change > PINCH) void pinchFit('cover');
+        else if (change < 1 / PINCH) void pinchFit('contain');
+        else return;
+        pinchFrom = fingerGap(e);
+    }
+
     function onContainerTouchStart(e: TouchEvent) {
         const target = e.target as HTMLElement;
         if (target.closest('button, input, select, a')) return;
         if (menuOpen) return;
         if (showNextOverlay || videoEl?.ended) return;
+        if (e.touches.length === 2 && !holdSpeedActive) {
+            clearTimeout(holdSpeedTimer);
+            clearTimeout(singleTapTimer);
+            pinchFrom = fingerGap(e);
+            return;
+        }
+        if (pinchFrom !== null) return;
         holdSpeedUsed = false;
         clearTimeout(holdSpeedTimer);
         holdSpeedTimer = setTimeout(() => startHoldSpeed(), 400);
@@ -2140,6 +2300,10 @@
     function onContainerTouchEnd(e: TouchEvent) {
         if (!('ontouchend' in window)) return;
         clearTimeout(holdSpeedTimer);
+        if (pinchFrom !== null) {
+            if (e.touches.length === 0) pinchFrom = null;
+            return;
+        }
         if (holdSpeedActive) {
             stopHoldSpeed();
             return;
@@ -2276,7 +2440,15 @@
 
     const releaseTags = $derived(parseReleaseTags(releaseName));
 
-    type Tool = { icon: IconName; label: string; run: () => void; panel?: PanelName; lit?: boolean; dot?: boolean };
+    type Tool = {
+        icon: IconName;
+        label: string;
+        run: () => void;
+        panel?: PanelName;
+        key?: PlayerAction;
+        lit?: boolean;
+        dot?: boolean;
+    };
     const party = $derived($watchTogether.active);
     const following = $derived(onNextEpisode ? nextEpisode() : null);
     const tools = $derived<Tool[]>([
@@ -2288,7 +2460,8 @@
         {
             icon: isFullscreen ? 'shrink' : 'expand',
             label: t(isFullscreen ? 'player.fullscreen_exit' : 'reader.fullscreen'),
-            run: toggleFullscreen
+            run: toggleFullscreen,
+            key: 'fullscreen'
         }
     ]);
 
@@ -2303,6 +2476,7 @@
 
     let progressPct = $derived(live ? 100 : duration > 0 ? (currentTime / duration) * 100 : 0);
     let bufferedPct = $derived(live ? 100 : duration > 0 ? (buffered / duration) * 100 : 0);
+    const smallPoster = $derived(posterUrl?.replace('/w500/', '/w185/'));
     let lastSrc = $state('');
     let seededSrc = $state(false);
     $effect(() => {
@@ -2314,6 +2488,8 @@
         if (src !== lastSrc && videoEl) {
             lastSrc = src;
             srcSwitching = true;
+            pausedAt = 0;
+            replayUntil = null;
             showNextOverlay = false;
             nextEpisodeDismissed = false;
             introSkipped = false;
@@ -2359,8 +2535,13 @@
     onmousemove={onContainerMouseMove}
     onmouseleave={onContainerMouseLeave}
     ontouchstart={onContainerTouchStart}
+    ontouchmove={onContainerTouchMove}
     ontouchend={onContainerTouchEnd}
+    ontouchcancel={() => (pinchFrom = null)}
 >
+    {#if glow && videoEl && !isMobile && videoFit === 'contain' && !prefersReducedMotion.current}
+        <PlayerGlow video={videoEl} />
+    {/if}
     <video
         bind:this={videoEl}
         crossorigin="anonymous"
@@ -2377,20 +2558,35 @@
         onended={onVideoEnded}
         onplay={() => {
             playing = true;
+            backAfterBreak();
             jumpToLive();
         }}
         onpause={() => {
             playing = false;
+            pausedAt = Date.now();
         }}
         onwaiting={() => {
             waiting = true;
             stallStart();
         }}
         oncanplay={() => {
-            waiting = false;
+            pictureReady();
             stallEnd();
         }}
-        onplaying={stallEnd}
+        onplaying={() => {
+            pictureReady();
+            stallEnd();
+        }}
+        onseeking={() => {
+            waiting = true;
+            pausedAt = 0;
+        }}
+        onseeked={pictureReady}
+        onsuspend={() => {
+            // no loading before the first tap on some phones
+            if (videoEl?.paused) waiting = false;
+        }}
+        onerror={() => (waiting = false)}
     >
         {#key subCacheBust}
             {#each subtitles as sub, i (sub.media_id + ':' + sub.id)}
@@ -2406,13 +2602,20 @@
     {#if partyOn && $watchTogether.wait && $watchTogether.waiting.length > 0}
         <p class="note">{t('player.waiting_for', { names: $watchTogether.waiting.join(', ') })}</p>
     {/if}
-    {#if waiting && !controlsVisible}<span class="spin" aria-hidden="true"></span>{/if}
+    {#if opening && smallPoster && !live}<PlayerOpening poster={smallPoster} />{/if}
+    {#if waiting}<PlayerRing bare={isMobile && controlsVisible} />{/if}
     {#if skipFlash}<p class="skipped at-{skipFlashSide}">{skipFlash}</p>{/if}
-    {#if holdSpeedActive}
-        <p class="note"><Icon name="skip-fast" class="w-4 h-4" />{fmtSpeed(HOLD_SPEED)}</p>
+    {#if holdSpeedActive && holdHidden && !controlsVisible}
+        <p class="note brief">{fmtSpeed(HOLD_SPEED)}<Icon name="skip-fast" solid class="w-4 h-4" /></p>
     {/if}
     {#if volumeNote}
         <p class="note"><Icon name={volumeIcon} class="w-4 h-4" />{volumePercent}%</p>
+    {/if}
+    {#if fitNote}
+        <p class="note">{t(FIT_CHOICES.find((c) => c.value === fitNote)!.label)}</p>
+    {/if}
+    {#if glowNote}
+        <p class="note">{t(glow ? 'player.glow_on' : 'player.glow_off')}</p>
     {/if}
     {#if showPlayFlash}
         <span class="flash" aria-hidden="true"><Icon name={showPlayFlash} class="w-10 h-10" /></span>
@@ -2438,7 +2641,8 @@
             onmouseover={onSubWord}
             onmouseout={clearWordHl}
             onclick={onSubWord}
-            class="custom-subs sub-{subSize} sub-color-{subColor} sub-bg-{subBg} sub-bgc-{subBgColor} sub-bgo-{subBgOpacity} {controlsVisible
+            class="custom-subs sub-{subSize} sub-color-{subColor} sub-bg-{subBg} sub-bgc-{subBgColor} sub-bgo-{subBgOpacity} {controlsVisible ||
+            barOnly
                 ? 'subs-up'
                 : ''}"
         >
@@ -2476,14 +2680,14 @@
             {/each}
         </div>
     {/if}
-    <div class="controls" class:off={!controlsVisible}>
+    <div class="controls" class:off={!controlsVisible && !barOnly} class:bar-only={barOnly}>
         <header>
             {#if onBack}
                 <button class="ctl" onclick={onBack} aria-label={t('common.back')} title={t('common.back')}>
                     <Icon name="chevron-left" class="w-6 h-6" strokeWidth={2} />
                 </button>
             {/if}
-            {#if posterUrl}<img src={posterUrl.replace('/w500/', '/w185/')} alt="" decoding="async" />{/if}
+            {#if smallPoster}<img src={smallPoster} alt="" decoding="async" />{/if}
             <div class="what">
                 <h1>{episodeLabel ?? title}</h1>
                 {#if releaseTags.length > 0}<p>{releaseTags.join(' · ')}</p>{/if}
@@ -2513,10 +2717,11 @@
                 ontouchmove={onSeekBarTouch}
                 onkeydown={onSeekBarKeydown}
             >
-                <div bind:this={seekTrackEl} class="track">
+                <div bind:this={seekTrackEl} class="track" class:held={holdSpeedActive && !live}>
                     <i class="buffered" style:width="{bufferedPct}%"></i>
                     <i class="played" style:width="{progressPct}%"></i>
-                    {#if seekHovering && duration > 0}
+                    {#if holdSpeedActive && !holdHidden && !live}<HoldPill speed={HOLD_SPEED} at={progressPct} />{/if}
+                    {#if seekHovering && !holdSpeedActive && duration > 0}
                         <span class="peek" style:left="{(seekPreviewTime / duration) * 100}%"
                             >{fmtClock(seekPreviewTime)}</span
                         >
@@ -2547,7 +2752,13 @@
                         if (!volumeDragging) showVolume = false;
                     }}
                 >
-                    <button class="ctl" onclick={toggleMute} aria-label={t('player.mute')} aria-pressed={muted}>
+                    <button
+                        class="ctl"
+                        onclick={toggleMute}
+                        title={withKey(t('player.mute'), 'mute')}
+                        aria-label={t('player.mute')}
+                        aria-pressed={muted}
+                    >
                         <Icon name={volumeIcon} class="w-6 h-6" />
                     </button>
                     <div
@@ -2587,7 +2798,7 @@
                             class="ctl"
                             class:lit={tool.lit}
                             onclick={tool.run}
-                            title={tool.label}
+                            title={tool.key ? withKey(tool.label, tool.key) : tool.label}
                             aria-label={tool.label}
                             aria-expanded={tool.panel ? panel === tool.panel : undefined}
                         >
@@ -2602,10 +2813,7 @@
     </div>
     {#if controlsVisible}
         <button class="middle" onclick={togglePlay} aria-label={t('player.toggle')}>
-            {#if waiting}<span class="spin"></span>{:else}<Icon
-                    name={playing ? 'pause' : 'play'}
-                    class="w-12 h-12"
-                />{/if}
+            <Icon name={playing ? 'pause' : 'play'} class="w-12 h-12" />
         </button>
     {/if}
     {#if panel === 'subs'}
@@ -2617,6 +2825,8 @@
             {secondSubIndex}
             {subtitles}
             {partyMode}
+            evenSound={evenSoundWorks ? evenSoundOn : null}
+            onEvenSound={toggleEvenSound}
             {learnAvailable}
             learnReady={!!learnLang}
             {learnMode}
@@ -2682,6 +2892,7 @@
             bind:subSync
             bind:subYOffset
             onClose={closePanel}
+            onHelp={() => togglePanel('help')}
             onClip={enterClipMode}
             onOpenChat={() => togglePanel('chat')}
             onStartParty={startWatchTogether}
@@ -2690,6 +2901,8 @@
             onSetVideoFit={setVideoFit}
             onSetLayoutMode={setLayoutMode}
         />
+    {:else if panel === 'help'}
+        <PlayerHelp skipSeconds={skipDuration} {learnOn} onClose={closePanel} />
     {:else if panel === 'episodes'}
         <EpisodeDrawer
             {episodes}
@@ -2744,7 +2957,7 @@
             onCreate={createClip}
         />
     {/if}
-    {#if subJobLabel}<p class="note" role="status"><span class="spin"></span>{subJobLabel}</p>{/if}
+    {#if subJobLabel}<p class="note" role="status"><Ring size={16} />{subJobLabel}</p>{/if}
     {#if subShiftFlash !== null}
         <p class="note" role="status">{t('player.sync_offset')} <b>{fmtDelay(subShiftFlash)}</b></p>
     {/if}
@@ -2786,6 +2999,18 @@
     .seek,
     .bar {
         pointer-events: auto;
+    }
+    header,
+    .bar,
+    footer::before {
+        transition:
+            opacity var(--pw-medium),
+            visibility var(--pw-medium);
+    }
+    .bar-only :is(header, .bar),
+    .bar-only footer::before {
+        visibility: hidden;
+        opacity: 0;
     }
     header {
         display: flex;
@@ -2844,8 +3069,18 @@
         background: var(--pw-live);
     }
     footer {
-        padding: 72px 32px calc(16px + env(safe-area-inset-bottom));
+        --side: 32px;
+        /* Room for the pill beside the timeline, 8px short of the screen edge */
+        --edge: calc(var(--side) - 8px);
+        position: relative;
+        padding: 72px var(--side) calc(16px + env(safe-area-inset-bottom));
+    }
+    footer::before {
+        position: absolute;
+        z-index: -1;
+        inset: 0;
         background: linear-gradient(transparent, rgb(0 0 0 / 0.82));
+        content: '';
     }
     .seek {
         position: relative;
@@ -2863,7 +3098,8 @@
         background: rgb(255 255 255 / 0.22);
         transition: height var(--pw-fast);
     }
-    .seek:is(:hover, :focus-visible) .track {
+    .seek:is(:hover, :focus-visible) .track,
+    .track.held {
         height: 7px;
     }
     .track i {
@@ -3025,7 +3261,8 @@
         font-size: 12px;
     }
     .compact footer {
-        padding: 28px 16px calc(6px + env(safe-area-inset-bottom));
+        --side: 16px;
+        padding-block: 28px calc(6px + env(safe-area-inset-bottom));
     }
     .compact .wide {
         display: none;
@@ -3061,7 +3298,7 @@
     .compact .middle {
         position: absolute;
         z-index: 22;
-        top: 45%;
+        top: 50%;
         left: 50%;
         display: grid;
         width: 76px;
@@ -3098,6 +3335,19 @@
     .note b {
         font-weight: 600;
         font-variant-numeric: tabular-nums;
+    }
+    .brief {
+        animation: brief 1.4s var(--pw-ease) forwards;
+    }
+    @keyframes brief {
+        0%,
+        100% {
+            opacity: 0;
+        }
+        12%,
+        75% {
+            opacity: 1;
+        }
     }
     .skipped {
         position: absolute;
@@ -3139,32 +3389,6 @@
         to {
             opacity: 0;
             scale: 1.5;
-        }
-    }
-    .spin {
-        width: 44px;
-        height: 44px;
-        border: 3px solid rgb(255 255 255 / 0.25);
-        border-top-color: #fff;
-        border-radius: 50%;
-        animation: turn 0.8s linear infinite;
-    }
-    .note .spin {
-        width: 15px;
-        height: 15px;
-        border-width: 2px;
-    }
-    .pw-pl-root > .spin {
-        position: absolute;
-        z-index: 10;
-        top: 50%;
-        left: 50%;
-        margin: -22px 0 0 -22px;
-        pointer-events: none;
-    }
-    @keyframes turn {
-        to {
-            rotate: 360deg;
         }
     }
     .still {
@@ -3238,6 +3462,10 @@
     }
     .custom-subs.subs-up {
         bottom: calc(5% + 66px);
+    }
+    /* Two more rows under the timeline on a phone */
+    .compact .custom-subs.subs-up {
+        bottom: calc(128px + env(safe-area-inset-bottom));
     }
     .custom-sub-line {
         font-family: 'Segoe UI', Tahoma, sans-serif;
@@ -3497,6 +3725,10 @@
         transform: translateY(calc(-62px + var(--sub-y, 0px)));
     }
 
+    /* Two fingers change the picture, not the zoom of the page */
+    .pw-pl-root {
+        touch-action: pan-x pan-y;
+    }
     .pw-pl-root:is(:focus, :focus-visible),
     [data-area]:is(:focus, :focus-visible) {
         outline: none;

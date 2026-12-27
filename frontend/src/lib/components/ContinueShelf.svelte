@@ -6,6 +6,7 @@
     import { t } from '#lib/i18n.svelte.ts';
     import { MOTION } from '#lib/motion.ts';
     import { percent, watchHref } from '#lib/resume.ts';
+    import { spoilers } from '#lib/spoilers.svelte.ts';
     import Icon from './Icon.svelte';
     import Scroller from './Scroller.svelte';
 
@@ -26,7 +27,8 @@
     }
 
     function still(item: ContinueItem): string {
-        if (item.position === 0 && item.episode_still_url) return item.episode_still_url;
+        const fresh = item.position === 0 ? (spoilers.still(item) ?? (spoilers.hidden ? item.poster_url : null)) : null;
+        if (fresh) return fresh;
         return api.thumbUrl(item.episode_id ?? item.media_id, item.position);
     }
 </script>
@@ -36,7 +38,7 @@
         <h2 class="pw-h2">{t('shelves.continue')}</h2>
         <Scroller class="cw-row">
             {#each continueWatching.items as item (item.media_id)}
-                {@const backup = item.episode_still_url ?? item.poster_url}
+                {@const backup = spoilers.still(item) ?? item.poster_url}
                 <div class="card">
                     <a
                         href={watchHref(item.media_id, item.episode_id)}

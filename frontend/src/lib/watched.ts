@@ -12,9 +12,13 @@ export function byEpisode(list: WatchProgress[]): ProgressByEpisode {
     return new Map(list.flatMap((p) => (p.episode_id ? [[p.episode_id, p] as const] : [])));
 }
 
+export function hasStarted(progress: WatchProgress | null | undefined): boolean {
+    return !!progress && (progress.completed || progress.position > STARTED_AFTER_S);
+}
+
 /** Seconds left in an episode stopped in the middle, else 0. */
 export function secondsLeft(progress: WatchProgress | null | undefined): number {
-    if (!progress || progress.completed || progress.position <= STARTED_AFTER_S) return 0;
+    if (!progress || progress.completed || !hasStarted(progress)) return 0;
     if (progress.position >= progress.duration * NEARLY_DONE) return 0;
     return progress.duration - progress.position;
 }

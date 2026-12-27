@@ -3,14 +3,26 @@
     import { t } from '#lib/i18n.svelte.ts';
     import Icon from './Icon.svelte';
 
-    let { children, class: klass = '' }: { children: Snippet; class?: string } = $props();
+    let {
+        children,
+        class: klass = '',
+        tabs = false,
+        label,
+        row = $bindable()
+    }: {
+        children: Snippet;
+        class?: string;
+        /** One line of buttons instead of a shelf: low arrows, visible all the time. */
+        tabs?: boolean;
+        label?: string;
+        row?: HTMLDivElement;
+    } = $props();
 
     /** Part of the visible width moved by one arrow click. */
     const STEP = 0.85;
     /** Leftover pixels that still count as the end of the row. */
     const EDGE_PX = 8;
 
-    let row = $state<HTMLDivElement>();
     let canL = $state(false);
     let canR = $state(false);
 
@@ -39,7 +51,7 @@
     });
 </script>
 
-<div class="pw-scroller">
+<div class="pw-scroller" class:is-tabs={tabs}>
     <div class="pw-shelf-fade pw-shelf-fade-left" class:is-visible={canL}></div>
     <div class="pw-shelf-fade pw-shelf-fade-right" class:is-visible={canR}></div>
     <button
@@ -60,7 +72,13 @@
     >
         <Icon name="chevron-right" class="w-3.5 h-3.5" strokeWidth={2.4} />
     </button>
-    <div class="pw-row-scroll {klass}" bind:this={row} onscroll={update}>
+    <div
+        class="{tabs ? '' : 'pw-row-scroll'} {klass}"
+        bind:this={row}
+        onscroll={update}
+        role={label ? 'group' : undefined}
+        aria-label={label}
+    >
         {@render children()}
     </div>
 </div>

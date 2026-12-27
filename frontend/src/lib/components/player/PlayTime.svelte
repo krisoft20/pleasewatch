@@ -2,8 +2,11 @@
     import { fmtClock } from '#lib/duration.ts';
     import { fmtHour } from '#lib/format.ts';
     import { t } from '#lib/i18n.svelte.ts';
+    import { MOTION } from '#lib/motion.ts';
+    import { fmtSpeed } from '#lib/player.ts';
+    import { fade } from 'svelte/transition';
 
-    /** `speed` counts for the hour at which playback ends. `spread` puts the two times at both edges. */
+    /** `speed` is shown unless normal and counts for the hour at which playback ends. `spread` puts the two times at both edges. */
     let {
         current,
         duration,
@@ -36,6 +39,7 @@
     <span>{fmtClock(current)}</span>
     {#if !spread}<i>/</i>{/if}
     <small>{showLeft ? `-${fmtClock(left)}` : fmtClock(duration)}</small>
+    {#if speed !== 1}<b transition:fade={{ duration: MOTION.medium }}>{fmtSpeed(speed)}</b>{/if}
     {#if endsAt}<em>{t('player.ends_at', { time: fmtHour(endsAt) })}</em>{/if}
 </button>
 
@@ -71,6 +75,21 @@
     }
     button:hover small {
         color: #fff;
+    }
+    b {
+        padding: 2px 8px;
+        border-radius: 99px;
+        background: var(--pw-accent);
+        color: var(--pw-on-accent);
+        font-size: 12.5px;
+        font-weight: 650;
+        line-height: 1.4;
+    }
+    /* Between the two times, which stay at the edges */
+    .spread b {
+        position: absolute;
+        left: 50%;
+        translate: -50% 0;
     }
     em {
         position: absolute;

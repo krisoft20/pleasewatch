@@ -4,6 +4,7 @@
     import { episodeTone, TONES, type EpisodeState } from '#lib/episodeTone.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { percent } from '#lib/resume.ts';
+    import { spoilers } from '#lib/spoilers.svelte.ts';
     import { secondsLeft } from '#lib/watched.ts';
     import Icon from './Icon.svelte';
     import WatchedButton from './WatchedButton.svelte';
@@ -53,6 +54,7 @@
         onDownload?: () => void;
     } = $props();
 
+    const veiled = $derived(spoilers.covers(progress));
     const watched = $derived(progress?.completed === true);
     const left = $derived(secondsLeft(progress));
     const tone = $derived(episodeTone(status, watched, !!airs));
@@ -76,9 +78,10 @@
 <div
     class="ep {tone}"
     class:next
+    class:veiled
     style:--i={index}
     style:--tone={next ? TONES.ready.color : TONES[tone].color}
-    title={overview}
+    title={veiled ? undefined : overview}
 >
     <div class="still">
         {#if still}<img src={still} alt="" loading="lazy" decoding="async" />{:else}<span class="nr">{number}</span
@@ -158,10 +161,18 @@
         object-fit: cover;
         transition:
             scale var(--pw-slow) var(--pw-ease),
+            filter var(--pw-slow),
             opacity var(--pw-medium);
     }
     .ep:hover img {
         scale: 1.05;
+    }
+    :is(.veiled, .veiled:hover) img {
+        filter: var(--pw-veil);
+        scale: 1.3;
+    }
+    .veiled:is(.missing, .soon) img {
+        filter: grayscale(1) var(--pw-veil);
     }
     .nr {
         color: var(--pw-up3);

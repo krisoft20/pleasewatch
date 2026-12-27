@@ -11,6 +11,7 @@
     import { clickOutside } from '#lib/dismiss.ts';
     import UserMenu from '#lib/components/UserMenu.svelte';
     import InboxList from '#lib/components/InboxList.svelte';
+    import Ring from '#lib/components/Ring.svelte';
     import { inbox } from '#lib/inbox.svelte.ts';
     import { titleHref } from '#lib/mediaKind.ts';
 
@@ -159,7 +160,7 @@
         </div>
         <div class="pw-bb-find-results">
             {#if busy && results.length === 0 && mangaHits.length === 0 && bookHits.length === 0}
-                <div class="pw-search-empty"><div class="pw-search-spin"></div></div>
+                <div class="pw-search-empty"><Ring /></div>
             {:else if q.trim().length >= 2 && results.length === 0 && mangaHits.length === 0 && bookHits.length === 0 && !busy}
                 <div class="pw-search-empty">{t('search.none', { q })}</div>
             {:else if mangaHits.length > 0}

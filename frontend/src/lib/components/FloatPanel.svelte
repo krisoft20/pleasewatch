@@ -15,6 +15,7 @@
         sheet = phone.current,
         onBack,
         onClose,
+        beside,
         children,
         footer
     }: {
@@ -27,6 +28,8 @@
         sheet?: boolean;
         onBack?: () => void;
         onClose: () => void;
+        /** Small button right after the title. */
+        beside?: Snippet;
         children: Snippet;
         footer?: Snippet;
     } = $props();
@@ -64,6 +67,7 @@
             </button>
         {/if}
         <h2>{title}</h2>
+        {@render beside?.()}
         <button class="pw-tool" onclick={onClose} aria-label={t('common.close')} title={t('common.close')}>
             <Icon name="close" class="w-[18px] h-[18px]" strokeWidth={2} />
         </button>
@@ -118,8 +122,10 @@
     header:has(> :first-child:is(button)) {
         padding-left: 8px;
     }
+    header > :last-child {
+        margin-left: auto;
+    }
     h2 {
-        flex: 1;
         min-width: 0;
         margin: 0;
         overflow: hidden;

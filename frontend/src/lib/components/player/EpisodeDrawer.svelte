@@ -5,6 +5,7 @@
     import FloatPanel from '#lib/components/FloatPanel.svelte';
     import { fmtDay } from '#lib/format.ts';
     import { t } from '#lib/i18n.svelte.ts';
+    import { spoilers } from '#lib/spoilers.svelte.ts';
     import type { EpisodeRecord, TmdbEpisode, WatchProgress } from '#lib/types.ts';
     import WatchedMark from '../WatchedMark.svelte';
     import NavRow from './NavRow.svelte';
@@ -107,7 +108,7 @@
                     disabled={ep.status !== 'ready'}
                     onclick={() => pick(ep)}
                 >
-                    <span class="still">
+                    <span class="still" class:veiled={!current && !watched && spoilers.covers(progress)}>
                         {#if meta?.still_url}<img src={meta.still_url} alt="" loading="lazy" />{:else}{ep.episode}{/if}
                         {#if current}
                             <span class="playing" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -185,6 +186,10 @@
         width: 100%;
         height: 100%;
         object-fit: cover;
+    }
+    .veiled img {
+        filter: var(--pw-veil);
+        scale: 1.3;
     }
     .seen img {
         opacity: 0.45;

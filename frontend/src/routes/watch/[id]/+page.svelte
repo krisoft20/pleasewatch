@@ -14,6 +14,7 @@
     import Player from '#lib/components/Player.svelte';
     import PlayerWait from '#lib/components/player/PlayerWait.svelte';
     import { i18n, subLangCode, t } from '#lib/i18n.svelte.ts';
+    import { afterBreak } from '#lib/player.ts';
     import { watchTogether } from '#lib/stores/watchTogether.ts';
     import { get } from 'svelte/store';
     import { episodeCode } from '#lib/episodeCode.ts';
@@ -80,7 +81,7 @@
         }
         try {
             const p = await api.getProgress(mediaId, episodeId);
-            resumeAt = p && !p.completed && p.position > 5 ? p.position : 0;
+            resumeAt = p && !p.completed && p.position > 5 ? afterBreak(p.position) : 0;
         } catch {
             resumeAt = 0;
         }

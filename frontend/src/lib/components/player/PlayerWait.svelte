@@ -1,6 +1,7 @@
 <script lang="ts">
     import EmptyState from '#lib/components/EmptyState.svelte';
     import { t } from '#lib/i18n.svelte.ts';
+    import PlayerRing from './PlayerRing.svelte';
 
     let { error = '', onBack }: { error?: string; onBack: () => void } = $props();
 </script>
@@ -11,7 +12,7 @@
             <button class="pw-btn" onclick={onBack}>{t('common.back')}</button>
         </EmptyState>
     {:else}
-        <EmptyState loading />
+        <PlayerRing />
     {/if}
 </div>
 

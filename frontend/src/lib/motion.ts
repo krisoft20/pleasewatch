@@ -5,5 +5,8 @@ export const MOTION = {
     get medium() {
         return prefersReducedMotion.current ? 0 : 260;
     },
+    get slow() {
+        return prefersReducedMotion.current ? 0 : 460;
+    },
     rise: 10
 };

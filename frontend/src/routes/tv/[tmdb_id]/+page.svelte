@@ -22,7 +22,11 @@
     import PackFilesModal from '#lib/components/PackFilesModal.svelte';
     import CastModal from '#lib/components/CastModal.svelte';
     import CastRow from '#lib/components/CastRow.svelte';
-    import AutoNext from '#lib/components/AutoNext.svelte';
+    import EpisodeOptions from '#lib/components/EpisodeOptions.svelte';
+    import Scroller from '#lib/components/Scroller.svelte';
+    import SelectMenu from '#lib/components/SelectMenu.svelte';
+    import { desk } from '#lib/viewport.svelte.ts';
+    import { prefersReducedMotion } from 'svelte/motion';
     import CollectionControl from '#lib/components/CollectionControl.svelte';
     import TmdbShelf from '#lib/components/TmdbShelf.svelte';
     import ShareButton from '#lib/components/ShareButton.svelte';
@@ -66,11 +70,17 @@
     let watched = $state<Map<string, WatchProgress>>(new Map());
 
     let activeSeason = $state<number | null>(null);
-    let seasonStrip = $state<HTMLElement>();
+    let seasonStrip = $state<HTMLDivElement>();
+    let centred: HTMLElement | undefined;
     $effect(() => {
         if (activeSeason === null || !seasonStrip) return;
         const tab = seasonStrip.querySelector<HTMLElement>('[aria-pressed="true"]');
-        if (tab) seasonStrip.scrollLeft = tab.offsetLeft - (seasonStrip.clientWidth - tab.offsetWidth) / 2;
+        if (!tab) return;
+        const left = tab.offsetLeft - (seasonStrip.clientWidth - tab.offsetWidth) / 2;
+        // At the right place from the start, moved smoothly after a click
+        const smooth = centred === seasonStrip && !prefersReducedMotion.current;
+        seasonStrip.scrollTo({ left, behavior: smooth ? 'smooth' : 'instant' });
+        centred = seasonStrip;
     });
     let episodes = $state<TmdbEpisode[]>([]);
     let loadingEps = $state(false);
@@ -738,6 +748,20 @@
         return base.sort((a, b) => a.season_number - b.season_number);
     });
 
+    const seasonOptions = $derived(
+        seasons.map((s) => {
+            const ready = readyInSeason(s.season_number);
+            return {
+                value: String(s.season_number),
+                label: seasonName(s),
+                note: ready > 0 ? `${ready}/${s.episode_count}` : String(s.episode_count),
+                done: ready >= s.episode_count
+            };
+        })
+    );
+    const seasonChoice = $derived(String(activeSeason));
+    const chooseSeason = (season: string) => (activeSeason = Number(season));
+
     const episodeTotal = $derived(seasons.reduce((sum, s) => sum + (s.season_number > 0 ? s.episode_count : 0), 0));
 
     function openEpisodePicker(ep: number, episodeId?: string) {
@@ -901,36 +925,52 @@
             <section class="pw-v1-body">
                 {#if seasons.length > 0}
                     <div class="pw-seasons">
-                        <div
-                            class="pw-season-tabs"
-                            bind:this={seasonStrip}
-                            role="group"
-                            aria-label={t('media.seasons_label')}
-                        >
-                            {#each seasons as s (s.season_number)}
-                                {@const ready = readyInSeason(s.season_number)}
-                                <button
-                                    class="pw-season-tab"
-                                    aria-pressed={activeSeason === s.season_number}
-                                    onclick={() => (activeSeason = s.season_number)}
-                                >
-                                    {seasonName(s)}
-                                    <span class:all={ready >= s.episode_count}>
-                                        {ready > 0 ? `${ready}/${s.episode_count}` : s.episode_count}
-                                    </span>
-                                </button>
-                            {/each}
-                        </div>
+                        {#if desk.current}
+                            <Scroller
+                                tabs
+                                class="pw-season-tabs"
+                                label={t('media.seasons_label')}
+                                bind:row={seasonStrip}
+                            >
+                                {#each seasonOptions as option (option.value)}
+                                    <button
+                                        class="pw-season-tab"
+                                        aria-pressed={seasonChoice === option.value}
+                                        onclick={() => chooseSeason(option.value)}
+                                    >
+                                        {option.label}
+                                        <span class:all={option.done}>{option.note}</span>
+                                    </button>
+                                {/each}
+                            </Scroller>
+                        {:else}
+                            <SelectMenu
+                                fill
+                                bind:value={() => seasonChoice, chooseSeason}
+                                options={seasonOptions}
+                                label={t('media.seasons_label')}
+                            />
+                        {/if}
                         {#if activeSeason !== null}
                             <div class="pw-season-actions">
                                 {#if !seasonComplete && !seasonPackActive}
-                                    <button class="pw-btn" onclick={() => (pickerSeasonPack = true)}>
-                                        <Icon name="download" class="w-[18px] h-[18px]" />{t('media.download_season')}
+                                    <button
+                                        class="pw-btn"
+                                        onclick={() => (pickerSeasonPack = true)}
+                                        aria-label={t('media.download_season')}
+                                    >
+                                        <Icon name="download" class="w-[18px] h-[18px]" />
+                                        <span class="pw-wide">{t('media.download_season')}</span>
                                     </button>
                                 {/if}
                                 {#if packDownload && canManage}
-                                    <button class="pw-btn" onclick={openPackFiles}>
-                                        <Icon name="list-lines" class="w-[18px] h-[18px]" />{t('media.skip_episodes')}
+                                    <button
+                                        class="pw-btn"
+                                        onclick={openPackFiles}
+                                        aria-label={t('media.skip_episodes')}
+                                    >
+                                        <Icon name="list-lines" class="w-[18px] h-[18px]" />
+                                        <span class="pw-wide">{t('media.skip_episodes')}</span>
                                     </button>
                                 {/if}
                                 <button
@@ -974,13 +1014,14 @@
                                         </button>
                                     {/if}
                                 {/if}
+                                <EpisodeOptions
+                                    mediaId={media?.id ?? null}
+                                    episodes={media?.episodes ?? []}
+                                    airing={airingLabel}
+                                />
                             </div>
                         {/if}
                     </div>
-
-                    {#if media}
-                        <AutoNext mediaId={media.id} episodes={media.episodes} airing={airingLabel} />
-                    {/if}
 
                     {#if loadingEps}
                         <EmptyState loading />

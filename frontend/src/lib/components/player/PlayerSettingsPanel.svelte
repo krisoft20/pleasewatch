@@ -23,6 +23,8 @@
         type FitMode,
         type LayoutMode
     } from '#lib/player.ts';
+    import { hasKeys, withKey } from '#lib/shortcuts.ts';
+    import Icon from '../Icon.svelte';
     import NavRow from './NavRow.svelte';
     import PickRow from './PickRow.svelte';
     import ToggleRow from './ToggleRow.svelte';
@@ -57,6 +59,7 @@
         subSync = $bindable(),
         subYOffset = $bindable(),
         onClose,
+        onHelp,
         onClip,
         onOpenChat,
         onStartParty,
@@ -85,6 +88,7 @@
         subSync: number;
         subYOffset: number;
         onClose: () => void;
+        onHelp: () => void;
         onClip: () => void;
         onOpenChat: () => void;
         onStartParty: () => void | Promise<void>;
@@ -106,6 +110,17 @@
     }
 </script>
 
+{#snippet help()}
+    <button
+        class="pw-tool help"
+        onclick={onHelp}
+        aria-label={t('help.shortcuts')}
+        title={withKey(t('help.shortcuts'), 'help')}
+    >
+        <Icon name="question" class="w-[18px] h-[18px]" />
+    </button>
+{/snippet}
+
 <FloatPanel
     title={t(PAGES[page])}
     place="bottom"
@@ -113,6 +128,7 @@
     sheet={isMobile}
     onBack={page === 'main' ? undefined : () => (page = 'main')}
     {onClose}
+    beside={page === 'main' && hasKeys() ? help : undefined}
 >
     {#if page === 'main'}
         <NavRow
@@ -309,6 +325,10 @@
         margin: 6px 10px;
         border: 0;
         background: var(--pw-line);
+    }
+    .help {
+        width: 28px;
+        height: 28px;
     }
     p {
         margin: 0;

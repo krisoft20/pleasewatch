@@ -1,17 +1,21 @@
 <script lang="ts">
     import { api, type AutoNext, type Episode } from '#lib/api.ts';
+    import { clickOutside } from '#lib/dismiss.ts';
     import { episodeCode } from '#lib/episodeCode.ts';
     import { explain } from '#lib/errors.ts';
     import { t } from '#lib/i18n.svelte.ts';
     import { refresher } from '#lib/refresher.svelte.ts';
-    import Switch from './Switch.svelte';
+    import { spoilers } from '#lib/spoilers.svelte.ts';
+    import Icon from './Icon.svelte';
+    import ToggleRow from './player/ToggleRow.svelte';
 
     let {
         mediaId,
         episodes,
         airing
     }: {
-        mediaId: string;
+        /** null for a title outside the library: nothing can be downloaded automatically yet. */
+        mediaId: string | null;
         episodes: Episode[];
         /** Premiere date as text, null for a past one. */
         airing: (date: string | null | undefined) => string | null;
@@ -19,6 +23,7 @@
 
     const POLL_MS = 2000;
 
+    let open = $state(false);
     let saved = $state<AutoNext | null>(null);
     let error = $state('');
     let busy = $state(false);
@@ -41,13 +46,14 @@
         const id = mediaId;
         saved = null;
         error = '';
+        if (!id) return;
         void load(id);
         return refresher.onRefresh(() => load(id));
     });
 
     $effect(() => {
-        if (!saved?.checking) return;
         const id = mediaId;
+        if (!id || !saved?.checking) return;
         const timer = setInterval(() => load(id), POLL_MS);
         return () => clearInterval(timer);
     });
@@ -60,8 +66,8 @@
     }
 
     async function toggle() {
-        if (busy || !saved) return;
         const [id, before] = [mediaId, saved];
+        if (busy || !id || !before) return;
         busy = true;
         error = '';
         saved = { on: !before.on, checking: !before.on, next: null };
@@ -78,49 +84,64 @@
     }
 </script>
 
-<div class="auto-next">
-    <button type="button" role="switch" aria-checked={on} aria-describedby="auto-next-status" onclick={toggle}>
-        <Switch {on} />
-        {t('auto_next.label')}
+<div class="options" use:clickOutside={() => (open = false)}>
+    <button
+        class="pw-sq"
+        class:lit={on || spoilers.hidden}
+        aria-expanded={open}
+        aria-label={t('media.episode_options')}
+        title={t('media.episode_options')}
+        onclick={() => (open = !open)}
+    >
+        <Icon name="sliders" class="w-[18px] h-[18px]" />
     </button>
-    <p id="auto-next-status" class:error aria-live="polite">{status}</p>
+    {#if open}
+        <div class="pw-menu" role="group" aria-label={t('media.episode_options')}>
+            {#if mediaId}
+                <div aria-live="polite">
+                    <ToggleRow
+                        icon="download"
+                        label={t('auto_next.label')}
+                        desc={status}
+                        value={on}
+                        onChange={toggle}
+                    />
+                </div>
+            {/if}
+            <ToggleRow
+                icon="eye-off"
+                label={t('spoilers.hide')}
+                desc={t('spoilers.about')}
+                value={spoilers.hidden}
+                onChange={() => spoilers.toggle()}
+            />
+        </div>
+    {/if}
 </div>
 
 <style>
-    .auto-next {
-        display: flex;
-        align-items: center;
-        gap: 6px 14px;
-        min-height: 36px;
-        margin-bottom: 16px;
-        font-size: 13px;
+    .options {
+        position: relative;
     }
-    button {
-        display: flex;
-        flex: none;
-        align-items: center;
-        gap: 10px;
-        min-height: 36px;
-        font-weight: 600;
-        color: var(--pw-fg);
-        cursor: pointer;
+    .lit {
+        color: var(--pw-accent);
     }
-    p {
-        min-width: 0;
-        margin: 0;
-        color: var(--pw-fg-dim);
+    .pw-menu {
+        width: 340px;
+        padding: 5px;
     }
-    .error {
-        color: var(--pw-danger);
+    .pw-menu :global(.pw-opt:is(:hover, :focus-visible)) {
+        background: var(--pw-up2);
     }
-    @media (max-width: 640px) {
-        .auto-next {
-            flex-wrap: wrap;
+
+    /* Phone layout, see viewport.svelte.ts: as wide as the row of season buttons */
+    :global(.pw-app:not(.has-side)) {
+        .options {
+            position: static;
         }
-        p {
-            flex-basis: 100%;
-            min-height: 2.8em;
-            line-height: 1.4;
+        .pw-menu {
+            left: 0;
+            width: auto;
         }
     }
 </style>

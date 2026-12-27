@@ -16,6 +16,7 @@
     import Crest from '#lib/components/Crest.svelte';
     import Icon from '#lib/components/Icon.svelte';
     import InboxList from '#lib/components/InboxList.svelte';
+    import Ring from '#lib/components/Ring.svelte';
     import Wordmark from '#lib/components/Wordmark.svelte';
     import { inbox } from '#lib/inbox.svelte.ts';
 
@@ -218,7 +219,7 @@
                             <Icon name="close" class="w-3.5 h-3.5" strokeWidth={2.2} />
                         </button>
                     {:else}
-                        <kbd>/</kbd>
+                        <kbd class="pw-key">/</kbd>
                     {/if}
                 </label>
 
@@ -247,7 +248,7 @@
                         {/if}
                         {#if searchBusy && searchResults.length === 0 && mangaHits.length === 0 && bookHits.length === 0}
                             <div class="pw-search-empty">
-                                <div class="pw-search-spin"></div>
+                                <Ring />
                             </div>
                         {:else if searchResults.length === 0 && mangaHits.length === 0 && bookHits.length === 0}
                             {#if liveHits.length === 0}
